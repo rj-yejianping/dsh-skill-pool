@@ -28,6 +28,7 @@ import { createMcpDisclosure } from './src/disclosure.js'
 import { createMountTracker } from './src/uploads.js'
 import { remountPoolServers } from './src/remount.js'
 import { resolvePool } from './src/rules.js'
+import { configureLibrary } from './src/library.js'
 
 /** Loader plugin name. */
 export const name = 'skill-pool'
@@ -54,18 +55,32 @@ const VERSION = (() => {
 export const Config = z.object({
   file: z.string().default('').description('Absolute state file path; empty uses $DSH_HOME/resource-pool/state.json.'),
   enabled: z.boolean().default(true).description('Master switch; false keeps the panel but never gates a session.'),
+  gitTimeoutMs: z.number().default(600_000).description('Timeout for one download: sparse clone, full clone, tarball fetch and tar unpack (ms). Raise it on a throttled link; the whole chain is per source.'),
+  checkTimeoutMs: z.number().default(30_000).description('Timeout for one small check request: git ls-remote, commits API, GitLab tree listing (ms). Kept short so a dead link fails fast instead of stalling a check-all.'),
+  proxy: z.string().default('').description('Proxy URL for GitHub/GitLab downloads, e.g. http://user:pass@host:port. Injected into git subprocesses and, when undici is available, into HTTP downloads. Empty means direct.'),
+  mirrorPrefix: z.string().default('').description('URL prefix prepended to GitHub clone and archive URLs, ghproxy style (e.g. https://mirror.example/). Empty means no mirror.'),
 })
 
 /**
  * Mount the plugin.
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
- * @param {{ file?: string, enabled?: boolean }} [config] - validated configuration.
+ * @param {{ file?: string, enabled?: boolean, gitTimeoutMs?: number, checkTimeoutMs?: number, proxy?: string, mirrorPrefix?: string }} [config] - validated configuration.
  */
 export function apply(ctx, config = {}) {
   const logger = ctx.logger ?? undefined
   const file = typeof config.file === 'string' && config.file.trim().length > 0 ? config.file.trim() : statePath()
   const store = new StateStore({ file, logger, version: VERSION })
   const masterEnabled = config.enabled !== false
+  // Download policy lives in the library module so the routes do not have to
+  // thread a settings object through every signature. Applied before any route
+  // can run.
+  configureLibrary({
+    downloadTimeoutMs: config.gitTimeoutMs,
+    checkTimeoutMs: config.checkTimeoutMs,
+    proxy: config.proxy,
+    mirrorPrefix: config.mirrorPrefix,
+    logger,
+  })
 
   /** Read the stored document with fail-closed validation (diagnostics too). */
   const readStoredState = () => store.read({ fresh: true })

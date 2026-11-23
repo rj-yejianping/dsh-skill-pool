@@ -37,7 +37,15 @@
 13. **折叠**：资源 tab 的仓库组与来源 tab 的仓库组都默认折叠，点 ▸ 或组名展开；折叠状态只在客户端内存里。
 14. **组级检查/更新**：来源 tab 的仓库组头显示汇总检查状态（任一 `update-available` → 有更新；
     否则任一 `error` → 失败；否则已是最新）与「检查 / 更新」按钮。检查走 `POST /source/check {ids}`，
-    更新对组内每条 Git 来源依次 `POST /source/update {id}`，一条失败不影响其余。
+    更新走 `POST /source/update-all {ids}`（0.6.0 起）：同一 `provider + project + branch` 的来源只克隆
+    一次、一次检出全部子目录，再逐个来源安装；一条失败不影响其余，每完成一条即落盘。
+    来源 tab 另有「更新全部」按钮，对全部 Git 来源做同一批量操作。
+15. **下载降级链（0.6.0）**：稀疏检出 → 2 s 后重试一次 → 全量 `git clone --depth 1` → tarball。
+    每段计时；全部失败时错误信息携带整条链。下载超时 600 s、检查超时 30 s（插件 `Config` 的
+    `gitTimeoutMs` / `checkTimeoutMs`）；`proxy` 注入 git 子进程与 HTTP 下载，`mirrorPrefix` 是
+    GitHub URL 的可选前缀。单来源 `POST /source/update` 也先 `ls-remote` 比 sha，未变则不下载。
+16. **批量更新的隔离**：缺失的子目录只让那一个来源失败（错误含子目录名），同组其余照常安装；
+    整组都没变化时不下载。`lastCheck` 逐来源记录 `up-to-date` 或 `error`。
 
 ## v5 增量（2026-11-20，插件 0.5.0；覆盖下文冲突处）
 
@@ -328,6 +336,7 @@ Fail-closed 增量：
 | POST | `/source/git` | `{url, provider?, branch?, subdir?, token?, label?, scope?, overwrite?}` | `{ok, state, source, installed, failures}` |
 | POST | `/source/check` | `{ids?: string[]}` | `{ok, state, results:[{id,label,status,current,remote,error?}]}` |
 | POST | `/source/update` | `{id}` | `{ok, state, source, installed, failures}` |
+| POST | `/source/update-all` | `{ids?: string[], force?}` | `{ok, state, results:[{id,changed,installed,failures,via,sha,error?}]}` |
 | POST | `/source/delete` | `{id}` | `{ok, state, removed:[], skipped:[]}` |
 | POST | `/mcp/import` | `{payload, scope?}` | `{ok, state, servers, mounts}`（立即返回，后台挂载） |
 | POST | `/mcp/remove` | `{server}` | `{ok, state}` |

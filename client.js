@@ -201,6 +201,11 @@ window.__ModuleLoader__.load({
         sourceChecking: '检查中…',
         sourceUpdate: '更新',
         sourceUpdating: '更新中…',
+        updateAll: '更新全部',
+        updatingAll: '更新中…',
+        updateAllHint: '同一仓库只克隆一次；每装完一个来源就刷新一次进度',
+        updateAllDone: '更新完成：{updated} 个已更新，{upToDate} 个已是最新',
+        updateAllPartial: '更新完成：{updated} 个已更新，{upToDate} 个已是最新，{failed} 个失败',
         sourceDelete: '删除',
         sourceDeleting: '删除中…',
         sourceDeleteConfirm: '只删除没有被其它来源引用的技能',
@@ -430,6 +435,11 @@ window.__ModuleLoader__.load({
         sourceChecking: 'Checking…',
         sourceUpdate: 'Update',
         sourceUpdating: 'Updating…',
+        updateAll: 'Update all',
+        updatingAll: 'Updating…',
+        updateAllHint: 'One clone per repository, and the list refreshes after every source',
+        updateAllDone: 'Updated: {updated} changed, {upToDate} already up to date',
+        updateAllPartial: 'Updated: {updated} changed, {upToDate} up to date, {failed} failed',
         sourceDelete: 'Delete',
         sourceDeleting: 'Deleting…',
         sourceDeleteConfirm: 'Only skills not referenced by another source are deleted',
@@ -3879,45 +3889,63 @@ window.__ModuleLoader__.load({
         [flash, loadBoard, setBusyKey, surfaceWarning],
       )
 
-      /** Update every Git import of one repository group, one after another. */
-      const updateGroupSources = useCallback(
-        async (groupKey, ids) => {
+      /**
+       * Run one batched update: the Host clones each repository once and writes
+       * every source as soon as it lands, so polling turns that into visible
+       * progress instead of one spinner for several minutes.
+       */
+      const runSourceBatch = useCallback(
+        async (ids, busyKey) => {
           const list = asStringArray(ids)
-          const busyKey = 'group:update:' + groupKey
           setBusyKey(busyKey, true)
           setError('')
-          let installed = 0
-          let failures = 0
-          let changed = 0
-          let warningPayload = null
+          const poll = setInterval(() => {
+            if (mounted.current) void loadBoard({ silent: true })
+          }, 1500)
           try {
-            for (const id of list) {
-              try {
-                const payload = await request(`${API}/source/update`, { method: 'POST', body: { id } })
-                if (!mounted.current) return
-                if (payload.state) {
-                  setBoard((current) => (current ? { ...current, state: normalizeState(payload.state) } : current))
-                }
-                if (payload.warning) warningPayload = payload
-                if (payload.changed !== false) changed += 1
-                installed += asArray(payload.installed).length
-                failures += asArray(payload.failures).length
-              } catch (cause) {
-                failures += 1
-                if (mounted.current) setError(messageOf(cause))
-              }
-            }
+            const payload = await request(`${API}/source/update-all`, {
+              method: 'POST',
+              body: list.length > 0 ? { ids: list } : {},
+            })
             if (!mounted.current) return
-            if (failures === 0) {
-              flash(changed === 0 ? TEXT.noticeSourceUpToDate : tf('noticeGroupUpdated', { count: installed }))
+            if (payload.state) {
+              setBoard((current) => (current ? { ...current, state: normalizeState(payload.state) } : current))
             }
-            if (warningPayload) surfaceWarning(warningPayload)
+            const results = asArray(payload.results)
+            const updated = results.filter((row) => row && row.changed === true).length
+            const upToDate = results.filter((row) => row && row.changed === false && asString(row.error).length === 0).length
+            const failed = results.filter((row) => row && asString(row.error).length > 0).length
+            const installed = results.reduce((total, row) => total + asArray(row && row.installed).length, 0)
+            if (failed > 0) {
+              const first = results.find((row) => row && asString(row.error).length > 0)
+              setError(
+                `${tf('updateAllPartial', { updated, upToDate, failed })}：${asString(first && first.id)} ${asString(first && first.error)}`,
+              )
+            } else {
+              flash(
+                updated === 0 && installed === 0
+                  ? TEXT.noticeSourceUpToDate
+                  : tf('updateAllDone', { updated, upToDate }),
+              )
+            }
+            surfaceWarning(payload)
             await loadBoard({ silent: true })
+          } catch (cause) {
+            if (mounted.current) setError(messageOf(cause))
           } finally {
+            clearInterval(poll)
             if (mounted.current) setBusyKey(busyKey, false)
           }
         },
         [flash, loadBoard, setBusyKey, surfaceWarning],
+      )
+
+      const updateAllSources = useCallback((ids) => runSourceBatch(ids, 'sources:update:all'), [runSourceBatch])
+
+      /** Update every Git import of one repository group, one batch, one clone. */
+      const updateGroupSources = useCallback(
+        (groupKey, ids) => runSourceBatch(ids, 'group:update:' + groupKey),
+        [runSourceBatch],
       )
 
       const deleteSource = useCallback(
@@ -5135,6 +5163,8 @@ window.__ModuleLoader__.load({
 
       function renderSources() {
         const checkAllBusy = isBusy('sources:check:all')
+        const updateAllBusy = isBusy('sources:update:all')
+        const gitSourceIds = sourceList.filter((source) => source.kind === 'git').map((source) => source.id)
         return h(
           'div',
           { style: S.stack },
@@ -5158,10 +5188,21 @@ window.__ModuleLoader__.load({
                   {
                     type: 'button',
                     style: S.buttonSmall,
-                    disabled: checkAllBusy || sourceList.length === 0,
+                    disabled: checkAllBusy || updateAllBusy || sourceList.length === 0,
                     onClick: () => void checkSources([]),
                   },
                   checkAllBusy ? TEXT.checkingAll : TEXT.checkAll,
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: S.buttonSmall,
+                    disabled: checkAllBusy || updateAllBusy || gitSourceIds.length === 0,
+                    title: TEXT.updateAllHint,
+                    onClick: () => void updateAllSources([]),
+                  },
+                  updateAllBusy ? TEXT.updatingAll : TEXT.updateAll,
                 ),
                 h('button', { type: 'button', style: S.buttonSmall, onClick: () => void loadBoard() }, TEXT.refresh),
               ),

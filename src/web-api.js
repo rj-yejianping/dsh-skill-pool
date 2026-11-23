@@ -64,6 +64,7 @@ import {
   removeSkillDir,
   removeSourceSkills,
   updateGitSource,
+  updateGitSources,
 } from './library.js'
 
 /** Route prefix below the origin root. */
@@ -1478,6 +1479,66 @@ export function registerWebApi({
   }
 
   /**
+   * Write one source update outcome into the document.
+   *
+   * Shared by the single-source route and the batched one so the two cannot
+   * drift on what matters: the effective scopes captured before a change,
+   * skills that disappeared upstream, and a source left with nothing installed.
+   *
+   * @param {object} doc - current document.
+   * @param {object} source - the source as it was before the update.
+   * @param {object} updated - an `updateGitSource`/`updateGitSources` result.
+   * @param {object} [lastCheck] - check record to store with the source.
+   * @returns {object} the next document.
+   */
+  const applySourceUpdate = (doc, source, updated, lastCheck) => {
+    const result = isObject(updated) ? updated : {}
+    const returned = isObject(result.source) ? result.source : {}
+    const installed = Array.isArray(result.installed) ? result.installed : []
+    const digests = isObject(result.digests) ? result.digests : {}
+    const removed = Array.isArray(result.removed)
+      ? result.removed.filter((name) => typeof name === 'string' && name.length > 0)
+      : []
+    const id = source.id
+    const nextSource = {
+      ...source,
+      ...returned,
+      id,
+      kind: 'git',
+      skills: Array.isArray(returned.skills) ? returned.skills : source.skills,
+      excluded: Array.isArray(returned.excluded)
+        ? returned.excluded
+        : Array.isArray(source.excluded)
+          ? source.excluded
+          : [],
+      ...(lastCheck === undefined ? {} : { lastCheck }),
+    }
+    const previous = captureEffectiveScopes(doc, installed)
+    let next = upsertSource(doc, nextSource)
+    next = installItems(next, installed, {
+      scope: undefined,
+      sourceId: id,
+      digests,
+      installedAt: new Date().toISOString(),
+      previous,
+    })
+    // Skills that disappeared upstream are gone from disk already.
+    const shared = sharedNames(next, id)
+    for (const name of removed) {
+      if (shared.has(name)) continue
+      next = removeItem(next, 'skill', name)
+    }
+    // An update that leaves the source with nothing installed turns it into a
+    // dead tree row: drop it (and its group) like a delete would.
+    const after = next.sources[id]
+    if (after !== undefined && (!Array.isArray(after.skills) || after.skills.length === 0)) {
+      const referenced = Object.values(next.skills).some((item) => item.sourceId === id)
+      if (!referenced) next = removeSource(next, id)
+    }
+    return next
+  }
+
+  /**
    * POST /dsh-skill-pool/source/check — compare each Git source's stored
    * commit with the remote one *without downloading the archive*. One failing
    * source is reported as `status: 'error'` in `results`; the route never 500s.
@@ -1595,54 +1656,16 @@ export function registerWebApi({
       })
       const result = installResult(updated)
       const changed = updated?.changed === true
-      const removed = Array.isArray(updated?.removed)
-        ? updated.removed.filter((name) => typeof name === 'string' && name.length > 0)
-        : []
       const returned = isObject(updated?.source) ? updated.source : {}
-      const nextSource = {
-        ...source,
-        ...returned,
-        id,
-        kind: 'git',
-        skills: Array.isArray(returned.skills) ? returned.skills : source.skills,
-        excluded: restore
-          ? []
-          : Array.isArray(returned.excluded)
-            ? returned.excluded
-            : Array.isArray(source.excluded)
-              ? source.excluded
-              : [],
-        lastCheck: {
-          at: new Date().toISOString(),
-          status: 'up-to-date',
-          remote: typeof returned.sha === 'string' ? returned.sha : '',
-          error: '',
-        },
+      const lastCheck = {
+        at: new Date().toISOString(),
+        status: 'up-to-date',
+        remote: typeof returned.sha === 'string' ? returned.sha : '',
+        error: '',
       }
       const state = await store.update((doc) => {
-        const previous = captureEffectiveScopes(doc, result.installed)
-        let next = upsertSource(doc, nextSource)
-        next = installItems(next, result.installed, {
-          scope: undefined,
-          sourceId: id,
-          digests: result.digests,
-          installedAt: new Date().toISOString(),
-          previous,
-        })
-        // Skills that disappeared upstream are gone from disk already.
-        const shared = sharedNames(next, id)
-        for (const name of removed) {
-          if (shared.has(name)) continue
-          next = removeItem(next, 'skill', name)
-        }
-        // An update that leaves the source with nothing installed turns it into
-        // a dead tree row: drop it (and its group) like a delete would.
-        const after = next.sources[id]
-        if (after !== undefined && (!Array.isArray(after.skills) || after.skills.length === 0)) {
-          const referenced = Object.values(next.skills).some((item) => item.sourceId === id)
-          if (!referenced) next = removeSource(next, id)
-        }
-        return next
+        const live = doc.sources[id] ?? source
+        return applySourceUpdate(doc, restore ? { ...live, excluded: [] } : live, updated, lastCheck)
       })
       return committed(state, {
         source: state.sources[id],
@@ -1653,6 +1676,103 @@ export function registerWebApi({
     } catch (error) {
       return stateFailure(error, 'resource-pool/update-failed', 400)
     }
+  }
+
+  /**
+   * POST /dsh-skill-pool/source/update-all — update several Git sources,
+   * cloning each repository once.
+   *
+   * Four skills from one repository used to be four full clones. This route
+   * groups the sources by repository and branch, skips a group whose stored
+   * commits all match the remote, and downloads one tree per group. Every source
+   * is written to the document as soon as it lands, so the panel can poll and
+   * show progress instead of one spinner for the whole run.
+   */
+  const sourceUpdateAllRoute = async (request) => {
+    const body = await readBody(request)
+    let ids
+    if (body.ids !== undefined) {
+      if (!Array.isArray(body.ids)) return failure('resource-pool/bad-ids', 'ids 必须是字符串数组')
+      ids = body.ids.map((id) => textOf(id)).filter((id) => id.length > 0)
+    }
+    const force = body.force === true
+    const current = await readState()
+    const results = []
+    const targets = []
+    const addRejected = (id, error) => results.push({ id, changed: false, installed: [], failures: [], error })
+    if (ids !== undefined) {
+      for (const id of ids) {
+        const source = current.sources[id]
+        if (source === undefined) {
+          addRejected(id, `来源 ${id} 不存在`)
+          continue
+        }
+        if (source.kind !== 'git') {
+          addRejected(id, '只有 Git 来源可以更新')
+          continue
+        }
+        targets.push(source)
+      }
+    } else {
+      for (const source of Object.values(current.sources)) {
+        if (source.kind === 'git') targets.push(source)
+      }
+    }
+    if (targets.length === 0) return committed(current, { results })
+
+    const tokens = new Map()
+    try {
+      for (const source of targets) tokens.set(source.id, await gitToken(source.tokenCredential))
+    } catch (error) {
+      return stateFailure(error, 'resource-pool/token-failed', 400)
+    }
+
+    try {
+      await updateGitSources({
+        sources: targets,
+        tokens,
+        force,
+        root: skillsRoot(),
+        onResult: async (row) => {
+          const id = textOf(row?.id)
+          const message = textOf(row?.error)
+          const sha = textOf(row?.sha)
+          const lastCheck = {
+            at: new Date().toISOString(),
+            status: message.length > 0 ? 'error' : 'up-to-date',
+            remote: sha,
+            error: message,
+          }
+          if (message.length > 0) {
+            results.push({ id, changed: false, installed: [], failures: [], error: message })
+            await store.update((doc) => {
+              const live = doc.sources[id]
+              if (live === undefined) return doc
+              return upsertSource(doc, { ...live, lastCheck })
+            })
+            return
+          }
+          const updated = { ...row, source: isObject(row?.source) ? row.source : {} }
+          await store.update((doc) => {
+            const live = doc.sources[id]
+            if (live === undefined) return doc
+            return applySourceUpdate(doc, { ...live, lastCheck }, updated, lastCheck)
+          })
+          results.push({
+            id,
+            changed: row?.changed === true,
+            installed: Array.isArray(row?.installed) ? row.installed : [],
+            failures: Array.isArray(row?.failures) ? row.failures : [],
+            via: textOf(row?.via),
+            sha,
+          })
+        },
+      })
+    } catch (error) {
+      return stateFailure(error, 'resource-pool/update-failed', 400)
+    }
+    const state = await readState()
+    return committed(state, { results })
   }
 
   /** POST /dsh-skill-pool/source/delete — remove a source and its skills. */
@@ -1726,6 +1846,7 @@ export function registerWebApi({
     ['/source/git', ['POST'], guarded(sourceGitRoute)],
     ['/source/check', ['POST'], guarded(sourceCheckRoute)],
     ['/source/update', ['POST'], guarded(sourceUpdateRoute)],
+    ['/source/update-all', ['POST'], guarded(sourceUpdateAllRoute)],
     ['/source/delete', ['POST'], guarded(sourceDeleteRoute)],
     ['/mcp/import', ['POST'], guarded(mcpImportRoute)],
     ['/mcp/remove', ['POST'], guarded(mcpRemoveRoute)],

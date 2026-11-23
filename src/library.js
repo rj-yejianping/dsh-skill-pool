@@ -11,10 +11,13 @@
  *   the same repository would otherwise re-download. The commit id comes from
  *   the clone, so the commits API stays out of the update path.
  * - No mandatory `git` binary: when git is absent, refuses a partial clone, or
- *   the endpoint is blocked, GitHub/GitLab tarball endpoints are fetched with
- *   `fetch` and unpacked with the system `tar` (present on this platform).
- *   Self-hosted GitLab and GitHub Enterprise installs are supported through the
- *   same paths, derived from the pasted URL instead of a hard-coded host.
+ *   the endpoint is blocked, the download degrades down a fixed chain — sparse
+ *   checkout (one retry) → full `git clone --depth 1` → GitHub/GitLab tarball
+ *   through `fetch` plus the system `tar`. Every stage is timed and the chain is
+ *   reported to the panel, so a slow link shows which stage failed instead of a
+ *   bare timeout. Self-hosted GitLab and GitHub Enterprise installs are supported
+ *   through the same paths, derived from the pasted URL instead of a hard-coded
+ *   host.
  * - Everything lands in `$DSH_HOME/resource-pool/library/skills/<name>/`, which
  *   is deliberately NOT `$DSH_HOME/skills`: the resource pool owns its own store
  *   and serves it through its own skill provider (`./provider.js`), so imported
@@ -42,12 +45,231 @@ const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 const MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
 /** Hard cap for entries in one archive. */
 const MAX_ENTRIES = 20_000
-/** Timeout for one Git fetch. */
-const GIT_TIMEOUT_MS = 45_000
-/** Timeout for one sparse-clone process (clone plus lazy blob fetch). */
-const GIT_CLONE_TIMEOUT_MS = 180_000
+/** Default timeout for one download (archive fetch, clone process, tar unpack). */
+const DEFAULT_DOWNLOAD_TIMEOUT_MS = 600_000
+/** Default timeout for one check request (`ls-remote`, commits API, tree listing). */
+const DEFAULT_CHECK_TIMEOUT_MS = 30_000
+/** Default delay before the single retry of a failed sparse checkout. */
+const DEFAULT_RETRY_DELAY_MS = 2_000
+/** Throughput floor (bytes/s) below which a git transfer counts as stalled. */
+const LOW_SPEED_LIMIT = 512
+/** How long (seconds) throughput may stay under the floor before git gives up. */
+const LOW_SPEED_TIME = 60
 /** `git` binary; overridable for hosts that keep it off PATH. */
 const GIT_BINARY = process.env.DSH_SKILL_POOL_GIT || 'git'
+
+/**
+ * Download policy in effect for this process.
+ *
+ * Module scope because the exported helpers are reached from several routes
+ * with no settings object in hand; the host replaces it once at mount time
+ * through {@link configureLibrary}. The defaults are the shipped policy, so
+ * tests and direct callers keep working without configuring anything.
+ */
+const policy = {
+  downloadTimeoutMs: DEFAULT_DOWNLOAD_TIMEOUT_MS,
+  checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
+  retryDelayMs: DEFAULT_RETRY_DELAY_MS,
+  proxy: '',
+  mirrorPrefix: '',
+  logger: null,
+}
+
+/** Cached `undici` proxy dispatcher; `undefined` until the first proxied fetch. */
+let proxyDispatcher
+/** Whether the dispatcher has been probed for the current proxy value. */
+let proxyProbed = false
+
+/**
+ * Replace the download policy.
+ *
+ * @param {object} [settings] - host settings; omitted fields keep their value.
+ * @param {number} [settings.downloadTimeoutMs] - download timeout in ms.
+ * @param {number} [settings.checkTimeoutMs] - check timeout in ms.
+ * @param {number} [settings.retryDelayMs] - delay before the sparse retry, in ms.
+ * @param {string} [settings.proxy] - proxy URL used by git and HTTP downloads.
+ * @param {string} [settings.mirrorPrefix] - prefix prepended to GitHub URLs.
+ * @param {object} [settings.logger] - host logger (`warn`/`info`/`debug`).
+ * @returns {object} the policy now in effect (without the logger).
+ */
+export function configureLibrary({ downloadTimeoutMs, checkTimeoutMs, retryDelayMs, proxy, mirrorPrefix, logger } = {}) {
+  if (Number.isFinite(downloadTimeoutMs) && downloadTimeoutMs > 0) policy.downloadTimeoutMs = Math.floor(downloadTimeoutMs)
+  if (Number.isFinite(checkTimeoutMs) && checkTimeoutMs > 0) policy.checkTimeoutMs = Math.floor(checkTimeoutMs)
+  if (Number.isFinite(retryDelayMs) && retryDelayMs >= 0) policy.retryDelayMs = Math.floor(retryDelayMs)
+  if (typeof proxy === 'string') {
+    const next = proxy.trim()
+    if (next !== policy.proxy) {
+      policy.proxy = next
+      proxyDispatcher = undefined
+      proxyProbed = false
+    }
+  }
+  if (typeof mirrorPrefix === 'string') {
+    const next = mirrorPrefix.trim()
+    // A ghproxy-style prefix is concatenated with an absolute URL, so it must end
+    // with the separator; an empty value means "no mirror".
+    policy.mirrorPrefix = next.length === 0 ? '' : next.endsWith('/') ? next : `${next}/`
+  }
+  if (logger !== undefined) policy.logger = logger ?? null
+  return { ...policy }
+}
+
+/** Write one policy log line through the host logger. Never throws. */
+function logLine(level, message) {
+  const line = `[skill-pool] ${message}`
+  // The host's logger keeps a ring buffer with no exporter attached in a `dsh
+  // web` deployment, so a log line there is invisible to whoever debugs a failed
+  // download. Mirror to stderr as well: the host's stdout/stderr is the file an
+  // operator greps. Structured logging stays best-effort.
+  try {
+    if (level === 'warn' || level === 'error') console.error(line)
+    else console.log(line)
+  } catch {
+    // A closed stdout must never abort a download.
+  }
+  const logger = policy.logger
+  if (logger === null || logger === undefined) return
+  const write = typeof logger[level] === 'function' ? logger[level] : logger.info
+  if (typeof write !== 'function') return
+  try {
+    write.call(logger, line)
+  } catch {
+    // A logger failure must never abort a download.
+  }
+}
+
+/** Last few non-empty lines of a detail string, folded onto one line. */
+function tailLines(detail, lines = 3) {
+  const parts = String(detail ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  return parts.slice(-lines).join(' | ')
+}
+
+/** Milliseconds as seconds with one decimal, for a stage summary. */
+function seconds(ms) {
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+/** Prefix one URL with the configured mirror, when there is one. */
+function viaMirror(url) {
+  return policy.mirrorPrefix.length > 0 ? `${policy.mirrorPrefix}${url}` : url
+}
+
+/** Wait for a delay in ms. */
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * An error that ends the whole download chain instead of falling through.
+ *
+ * A wrong sub-directory name is a configuration mistake, not link jitter:
+ * retrying it, or retrying a full clone, cannot make the directory appear.
+ * @param {string} message - operator-facing message.
+ * @returns {Error} error flagged `permanent`.
+ */
+function permanentError(message) {
+  const error = new Error(message)
+  error.permanent = true
+  return error
+}
+
+/**
+ * Throw when a requested sub-directory is missing from a checked-out tree.
+ * @param {string} base - the repository root inside the work directory.
+ * @param {string[]} wanted - requested sub-directories.
+ * @param {string} branch - branch name, for the message.
+ */
+async function assertSubdirs(base, wanted, branch, { tolerant = false } = {}) {
+  const missing = []
+  for (const dir of wanted) {
+    try {
+      await stat(join(base, dir))
+    } catch {
+      missing.push(dir)
+    }
+  }
+  if (missing.length === 0) return []
+  // The batched update asks for the list instead of an error: it drops exactly
+  // the source that named the missing directory and keeps its siblings.
+  if (tolerant) return missing
+  const error = permanentError(`子目录 ${missing[0]} 在 ${branch} 上不存在`)
+  error.subdir = missing[0]
+  throw error
+}
+
+/**
+ * Stage log of one download: what was tried, in order, how long it took and why
+ * each stage failed.
+ *
+ * The fallback used to be silent, which left a bare archive-leg timeout as the
+ * only visible symptom. The panel shows this chain instead.
+ *
+ * @returns {{steps: Array<object>, run: Function, summary: Function}} trace handle.
+ */
+function createTrace() {
+  const steps = []
+  return {
+    steps,
+    async run(label, fn) {
+      const started = Date.now()
+      try {
+        const value = await fn()
+        steps.push({ label, ok: true, ms: Date.now() - started })
+        return value
+      } catch (error) {
+        steps.push({
+          label,
+          ok: false,
+          ms: Date.now() - started,
+          detail: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
+    },
+    summary() {
+      return steps
+        .map((step) => {
+          if (step.ok) return `${step.label}成功（${seconds(step.ms)}）`
+          return `${step.label}失败（${seconds(step.ms)}：${tailLines(step.detail)}）`
+        })
+        .join(' → ')
+    },
+  }
+}
+
+/**
+ * `fetch` dispatcher for the configured proxy.
+ *
+ * Node's `fetch` ignores `http_proxy`/`https_proxy`, so a proxy only reaches
+ * HTTP downloads through an undici dispatcher. `undici` ships with the host but
+ * is imported lazily: without it, git subprocesses still go through the proxy
+ * and HTTP downloads go direct, with one warning.
+ *
+ * @returns {Promise<object|undefined>} dispatcher, or `undefined` for a direct fetch.
+ */
+async function proxyDispatcherFor() {
+  if (policy.proxy.length === 0) return undefined
+  if (!proxyProbed) {
+    proxyProbed = true
+    try {
+      const { ProxyAgent } = await import('undici')
+      proxyDispatcher = new ProxyAgent(policy.proxy)
+    } catch {
+      proxyDispatcher = null
+      logLine('warn', '代理已配置，但当前环境没有 undici：HTTP 下载将直连，git 子进程仍走代理')
+    }
+  }
+  return proxyDispatcher ?? undefined
+}
+
+/** `dispatcher` fetch option for the configured proxy, or an empty object. */
+async function dispatcherOption() {
+  const dispatcher = await proxyDispatcherFor()
+  return dispatcher === undefined ? {} : { dispatcher }
+}
 
 /**
  * Directory holding every skill the resource pool owns.
@@ -646,12 +868,14 @@ export function parseRepoUrl(value, { provider: forced = 'auto' } = {}) {
 function archiveUrlOf(repo, branch) {
   if (repo.provider === 'github') {
     // codeload is the documented fast path on github.com; GHE serves the same
-    // archive from the web origin.
-    return repo.host === 'github.com'
+    // archive from the web origin, and so does a local `file://` fixture used by
+    // the tests, which must never reach the network.
+    const remote = /^https?:/i.test(repo.origin) && repo.host === 'github.com'
       ? `https://codeload.github.com/${repo.project}/tar.gz/refs/heads/${encodeURIComponent(branch)}`
       : `${repo.origin}/${repo.project}/archive/refs/heads/${encodeURIComponent(branch)}.tar.gz`
+    return viaMirror(remote)
   }
-  return `${repo.apiBase}/projects/${encodeURIComponent(repo.project)}/repository/archive.tar.gz?sha=${encodeURIComponent(branch)}`
+  return viaMirror(`${repo.apiBase}/projects/${encodeURIComponent(repo.project)}/repository/archive.tar.gz?sha=${encodeURIComponent(branch)}`)
 }
 
 /**
@@ -672,9 +896,15 @@ function providerHeaders(provider, token) {
   return { 'user-agent': 'dsh-skill-pool', 'PRIVATE-TOKEN': token }
 }
 
-/** Download one archive with a timeout. */
+/** Download one archive with the download timeout. */
 async function fetchBuffer(url, headers) {
-  const response = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(GIT_TIMEOUT_MS) })
+  const dispatcher = await proxyDispatcherFor()
+  const response = await fetch(url, {
+    headers,
+    redirect: 'follow',
+    signal: AbortSignal.timeout(policy.downloadTimeoutMs),
+    ...(dispatcher === undefined ? {} : { dispatcher }),
+  })
   if (!response.ok) {
     const hint = response.status === 404 ? '（仓库或分支不存在，或私有仓库缺少 token）' : ''
     const error = new Error(`下载失败：HTTP ${response.status}${hint}`)
@@ -697,11 +927,13 @@ function isArchiveBlocked(error) {
   return status === 406 || status === 403 || status === 415
 }
 
-/** Fetch one GitLab API document as JSON. */
+/** Fetch one GitLab API document as JSON, on the check timeout. */
 async function gitlabJson(repo, path, token) {
+  const dispatcher = await proxyDispatcherFor()
   const response = await fetch(`${repo.apiBase}${path}`, {
     headers: providerHeaders(repo.provider, token),
-    signal: AbortSignal.timeout(GIT_TIMEOUT_MS),
+    signal: AbortSignal.timeout(policy.checkTimeoutMs),
+    ...(dispatcher === undefined ? {} : { dispatcher }),
   })
   if (!response.ok) {
     const hint = response.status === 404 ? '（仓库或分支不存在，或私有仓库缺少 token）' : ''
@@ -751,9 +983,14 @@ async function readTreeViaApi(repo, branch, token) {
     for (;;) {
       const path = queue.shift()
       if (path === undefined) return
+      const dispatcher = await proxyDispatcherFor()
       const response = await fetch(
         `${repo.apiBase}/projects/${project}/repository/files/${encodeURIComponent(path)}/raw?ref=${encodeURIComponent(branch)}`,
-        { headers: providerHeaders(repo.provider, token), signal: AbortSignal.timeout(GIT_TIMEOUT_MS) },
+        {
+          headers: providerHeaders(repo.provider, token),
+          signal: AbortSignal.timeout(policy.downloadTimeoutMs),
+          ...(dispatcher === undefined ? {} : { dispatcher }),
+        },
       )
       if (!response.ok) {
         const error = new Error(`读取 ${path} 失败：HTTP ${response.status}`)
@@ -799,7 +1036,11 @@ async function resolveRemoteSha({ repo, branch, token }) {
   const headers = repo.provider === 'github'
     ? { ...providerHeaders(repo.provider, token), accept: 'application/vnd.github+json' }
     : providerHeaders(repo.provider, token)
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(GIT_TIMEOUT_MS) })
+  const response = await fetch(viaMirror(url), {
+    headers,
+    signal: AbortSignal.timeout(policy.checkTimeoutMs),
+    ...(await dispatcherOption()),
+  })
   if (!response.ok) {
     const hint = response.status === 404 ? '（仓库或分支不存在，或私有仓库缺少 token）' : ''
     throw new Error(`查询提交失败：HTTP ${response.status}${hint}`)
@@ -826,7 +1067,10 @@ async function resolveRemoteSha({ repo, branch, token }) {
 export async function remoteShaViaGit({ repo, branch, token = '' } = {}) {
   if (typeof repo !== 'object' || repo === null) throw new Error('缺少仓库信息')
   if (typeof branch !== 'string' || branch.length === 0) throw new Error('缺少分支名')
-  const out = await runGit(['ls-remote', cloneUrlOf(repo), `refs/heads/${branch}`], { env: gitEnv(token) })
+  const out = await runGit(['ls-remote', cloneUrlOf(repo), `refs/heads/${branch}`], {
+    env: gitEnv(token),
+    timeoutMs: policy.checkTimeoutMs,
+  })
   const line = out
     .split('\n')
     .map((value) => value.trim())
@@ -878,22 +1122,27 @@ function gitCommandLabel(args) {
 /**
  * Run one git command.
  * @param {string[]} args - git arguments.
- * @param {{cwd?: string, env?: Record<string, string>}} [options] - process options.
+ * @param {{cwd?: string, env?: Record<string, string>, timeoutMs?: number}} [options] - process options.
  * @returns {Promise<string>} standard output.
  */
-async function runGit(args, { cwd, env } = {}) {
+async function runGit(args, { cwd, env, timeoutMs } = {}) {
+  const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : policy.downloadTimeoutMs
+  const started = Date.now()
   try {
     const { stdout } = await execFileAsync(GIT_BINARY, args, {
       cwd,
       env,
-      timeout: GIT_CLONE_TIMEOUT_MS,
+      timeout: limit,
       maxBuffer: 16 * 1024 * 1024,
     })
     return stdout
   } catch (error) {
     const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : ''
     const detail = stderr.length > 0 ? stderr : error instanceof Error ? error.message : String(error)
-    throw new Error(`git ${gitCommandLabel(args)} 失败：${detail.split('\n').slice(-3).join(' ')}`)
+    const killed = error?.killed === true || error?.signal !== undefined && error?.signal !== null
+    const label = gitCommandLabel(args)
+    if (killed) throw new Error(`git ${label} 超过 ${seconds(limit)} 被中止（已用 ${seconds(Date.now() - started)}）`)
+    throw new Error(`git ${label} 失败：${detail.split('\n').slice(-3).join(' ')}`)
   }
 }
 
@@ -904,17 +1153,23 @@ async function runGit(args, { cwd, env } = {}) {
  * @returns {string} https clone URL.
  */
 function cloneUrlOf(repo) {
-  return `${repo.origin}/${repo.project}.git`
+  return viaMirror(`${repo.origin}/${repo.project}.git`)
 }
 
 /**
- * Environment for one git command: no interactive credential prompt, and the
- * token handed over through `GIT_CONFIG_*` instead of argv.
+ * Environment for one git command: no interactive credential prompt, the token
+ * handed over through `GIT_CONFIG_*` instead of argv, and the proxy the operator
+ * configured (git reads these, `fetch` does not).
  * @param {string} token - access token.
  * @returns {NodeJS.ProcessEnv} child environment.
  */
 function gitEnv(token) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+  if (policy.proxy.length > 0) {
+    for (const key of ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) {
+      env[key] = policy.proxy
+    }
+  }
   if (typeof token === 'string' && token.length > 0) {
     env.GIT_CONFIG_COUNT = '1'
     env.GIT_CONFIG_KEY_0 = 'http.extraHeader'
@@ -924,35 +1179,77 @@ function gitEnv(token) {
 }
 
 /**
+ * Normalize a `subdir` / `subdirs` pair into the list of directories to check out.
+ *
+ * An empty list means "the whole tree": a source that names no sub-directory
+ * installs everything, and an explicit `.` means the same thing.
+ *
+ * @param {string|string[]|undefined} value - one sub-directory or a list.
+ * @returns {string[]} trimmed, de-duplicated directories (never empty strings).
+ */
+function wantedSubdirs(value) {
+  const list = Array.isArray(value) ? value : value === undefined ? [] : [value]
+  const out = []
+  for (const item of list) {
+    const dir = typeof item === 'string' ? item.trim().replace(/^\.\/+/, '') : ''
+    if (dir.length === 0 || dir === '.') continue
+    if (!out.includes(dir)) out.push(dir)
+  }
+  return out
+}
+
+/**
+ * Move a finished clone into `tree/<project>` and read it back as files.
+ *
+ * @param {object} options - finishing options.
+ * @param {string} options.cloneDir - the clone directory.
+ * @param {string} options.extractDir - the tree directory the caller owns.
+ * @param {string} options.project - `owner/repo`, for the top-level folder name.
+ * @returns {Promise<{extractDir: string, sha: string, digest: string, files: number}>} tree location and identity.
+ */
+async function finishClone({ cloneDir, extractDir, project }) {
+  const sha = (await runGit(['-C', cloneDir, 'rev-parse', 'HEAD'], { env: gitEnv('') })).trim()
+  const target = join(extractDir, project.split('/').pop())
+  await mkdir(extractDir, { recursive: true })
+  await rename(cloneDir, target)
+  await rm(join(target, '.git'), { recursive: true, force: true })
+  const files = await readTree(target)
+  return { extractDir, sha, digest: bundleDigest(files), files: files.length }
+}
+
+/**
  * Fetch one repository through a shallow, blob-less, sparse checkout.
  *
- * A source installs exactly one directory, so only that directory's blobs are
+ * A source installs one directory, so only that directory's blobs are
  * downloaded: kilobytes instead of the multi-megabyte archive codeload serves
- * for every source of the same repo. The commit id comes from the clone itself,
- * which also keeps the commits API (and its rate limit) out of the update path.
+ * for every source of the same repo. Several directories of the same repo can be
+ * checked out in one clone, which is what the batched update uses. The commit id
+ * comes from the clone itself, so the commits API stays out of the update path.
  *
  * @param {object} options - clone options.
  * @param {object} options.repo - `parseRepoUrl` result.
  * @param {string} options.branch - branch or tag name.
  * @param {string} [options.subdir] - directory the source installs from.
+ * @param {string[]} [options.subdirs] - several directories to check out at once.
  * @param {string} [options.token] - access token.
  * @param {string} options.workDir - temporary directory owned by the caller.
  * @returns {Promise<{extractDir: string, sha: string, digest: string, files: number}>} tree location and identity.
  */
-export async function sparseCloneRepo({ repo, branch, subdir = '', token = '', workDir } = {}) {
+export async function sparseCloneRepo({ repo, branch, subdir = '', subdirs, token = '', workDir, tolerantSubdirs = false } = {}) {
   if (typeof repo !== 'object' || repo === null) throw new Error('缺少仓库信息')
   if (typeof workDir !== 'string' || workDir.length === 0) throw new Error('缺少临时目录')
   if (typeof branch !== 'string' || branch.length === 0) throw new Error('缺少分支名')
-  const wanted = typeof subdir === 'string' ? subdir.trim() : ''
-  const sparse = wanted.length > 0 && wanted !== '.'
+  const wanted = wantedSubdirs(subdirs !== undefined ? subdirs : [subdir])
+  const sparse = wanted.length > 0
+  let missing = []
   const cloneDir = join(workDir, 'clone')
   const extractDir = join(workDir, 'tree')
   const env = gitEnv(token)
-  // A stalled transfer must fail fast instead of burning the wall-clock timeout:
-  // git aborts once throughput stays under 1 KB/s for 20 s.
+  // A stalled transfer must fail fast instead of burning the whole download
+  // timeout; the floor is low enough that a throttled-but-moving link survives.
   const args = [
-    '-c', 'http.lowSpeedLimit=1000',
-    '-c', 'http.lowSpeedTime=20',
+    '-c', `http.lowSpeedLimit=${LOW_SPEED_LIMIT}`,
+    '-c', `http.lowSpeedTime=${LOW_SPEED_TIME}`,
     'clone', '--depth', '1', '--filter=blob:none', '--branch', branch, '--quiet',
   ]
   if (sparse) args.push('--sparse')
@@ -962,49 +1259,159 @@ export async function sparseCloneRepo({ repo, branch, subdir = '', token = '', w
     const checkout = ['-C', cloneDir, 'sparse-checkout', 'set']
     // Cone mode rejects `*?[]\` in a directory name unless the check is skipped,
     // and a repository may legitimately hold such a name.
-    if (/[*?[\]\\]/.test(wanted)) checkout.push('--skip-checks')
-    checkout.push('--', wanted)
+    if (wanted.some((dir) => /[*?[\]\\]/.test(dir))) checkout.push('--skip-checks')
+    checkout.push('--', ...wanted)
     await runGit(checkout, { env })
+    // `sparse-checkout set` accepts a directory the commit does not have and
+    // simply checks out nothing, which used to surface much later as a bare
+    // ENOENT from the installer.
+    missing = await assertSubdirs(cloneDir, wanted, branch, { tolerant: tolerantSubdirs })
   }
-  const sha = (await runGit(['-C', cloneDir, 'rev-parse', 'HEAD'], { env })).trim()
-  const target = join(extractDir, repo.project.split('/').pop())
-  await mkdir(extractDir, { recursive: true })
-  await rename(cloneDir, target)
-  await rm(join(target, '.git'), { recursive: true, force: true })
-  const files = await readTree(target)
-  return { extractDir, sha, digest: bundleDigest(files), files: files.length }
+  const done = await finishClone({ cloneDir, extractDir, project: repo.project })
+  return missing.length > 0 ? { ...done, missing } : done
+}
+
+/**
+ * Fetch one repository with a plain shallow clone — no partial clone, no sparse
+ * filter — as the second step of the download chain.
+ *
+ * This is the answer to "the sparse leg keeps failing": it uses the same git
+ * transport, which on this network is five to ten times faster than the tarball
+ * endpoint, and it materialises the whole tree, which the installer then narrows
+ * to the source's sub-directory.
+ *
+ * @param {object} options - clone options.
+ * @param {object} options.repo - `parseRepoUrl` result.
+ * @param {string} options.branch - branch or tag name.
+ * @param {string} [options.token] - access token.
+ * @param {string} options.workDir - temporary directory owned by the caller.
+ * @returns {Promise<{extractDir: string, sha: string, digest: string, files: number}>} tree location and identity.
+ */
+export async function fullCloneRepo({ repo, branch, token = '', workDir, subdirs, tolerantSubdirs = false } = {}) {
+  if (typeof repo !== 'object' || repo === null) throw new Error('缺少仓库信息')
+  if (typeof workDir !== 'string' || workDir.length === 0) throw new Error('缺少临时目录')
+  if (typeof branch !== 'string' || branch.length === 0) throw new Error('缺少分支名')
+  const cloneDir = join(workDir, 'clone')
+  const extractDir = join(workDir, 'tree')
+  const env = gitEnv(token)
+  await runGit(
+    [
+      '-c', `http.lowSpeedLimit=${LOW_SPEED_LIMIT}`,
+      '-c', `http.lowSpeedTime=${LOW_SPEED_TIME}`,
+      'clone', '--depth', '1', '--branch', branch, '--quiet',
+      cloneUrlOf(repo), cloneDir,
+    ],
+    { cwd: workDir, env },
+  )
+  const wanted = wantedSubdirs(subdirs)
+  const missing = wanted.length > 0
+    ? await assertSubdirs(cloneDir, wanted, branch, { tolerant: tolerantSubdirs })
+    : []
+  const done = await finishClone({ cloneDir, extractDir, project: repo.project })
+  return missing.length > 0 ? { ...done, missing } : done
 }
 
 /**
  * Download and unpack one repository into a temporary directory.
  *
- * GitHub sources take the sparse checkout first: the pool installs one folder,
- * so pulling the whole archive is both slow and, on a throttled link, a
- * guaranteed timeout. The archive endpoint stays as the fallback (no git
- * binary, older git, a host that refuses partial clones), and when a GitLab
- * instance refuses archives (406) the tree is rebuilt through its API, so the
- * install path downstream does not care which route produced it.
+ * The chain is fixed and one-directional:
+ *
+ * 1. sparse checkout (one retry, because the failures are link jitter: HTTP 408
+ *    from the server, a stalled transfer, a dead TCP connect);
+ * 2. a plain shallow `git clone --depth 1` of the whole tree — same transport,
+ *    no partial-clone machinery;
+ * 3. the provider tarball, whose `codeload` endpoint is served by a different
+ *    (and on this network much slower) route than `github.com` itself.
+ *
+ * Every stage is timed. A failure reports the whole chain, never just the last
+ * timeout: a silent fallback was what made the original 45-second error
+ * unreadable. When a GitLab instance refuses archives (406) the tree is rebuilt
+ * through its API, so the install path downstream does not care which route
+ * produced it.
  *
  * @param {object} options - download options.
  * @param {object} options.repo - `parseRepoUrl` result.
  * @param {string} options.branch - branch name.
  * @param {string} [options.subdir] - directory the source installs from.
+ * @param {string[]} [options.subdirs] - several directories, fetched in one clone.
  * @param {string} [options.token] - access token.
- * @returns {Promise<{workDir: string, extractDir: string, sha: string, digest: string, files: number, sparse: boolean}>} unpacked tree.
+ * @returns {Promise<{workDir: string, extractDir: string, sha: string, digest: string, files: number, sparse: boolean, via: string, trace: object}>} unpacked tree.
  */
-export async function downloadRepo({ repo, branch, subdir = '', token = '' } = {}) {
+export async function downloadRepo({ repo, branch, subdir = '', subdirs, token = '', tolerantSubdirs = false } = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'rp-git-'))
-  if (repo.provider === 'github' && await gitAvailable()) {
+  const trace = createTrace()
+  const wanted = wantedSubdirs(subdirs !== undefined ? subdirs : [subdir])
+  const label = `${repo.project}@${branch}`
+  const usableGit = repo.provider === 'github' && await gitAvailable()
+  /** Drop whatever a failed attempt left behind before the next stage runs. */
+  const reset = async () => {
+    await rm(join(workDir, 'clone'), { recursive: true, force: true })
+    await rm(join(workDir, 'tree'), { recursive: true, force: true })
+  }
+  const steps = []
+  if (usableGit) {
+    steps.push({
+      label: '稀疏检出',
+      run: async () => { await reset(); return sparseCloneRepo({ repo, branch, subdirs: wanted, token, workDir, tolerantSubdirs }) },
+    })
+    steps.push({
+      label: '稀疏检出（重试）',
+      delayMs: policy.retryDelayMs,
+      run: async () => { await reset(); return sparseCloneRepo({ repo, branch, subdirs: wanted, token, workDir, tolerantSubdirs }) },
+    })
+    steps.push({
+      label: '全量克隆',
+      delayMs: 500,
+      run: async () => { await reset(); return fullCloneRepo({ repo, branch, token, workDir, subdirs: wanted, tolerantSubdirs }) },
+    })
+  }
+  steps.push({
+    label: '整包下载',
+    delayMs: usableGit ? 500 : 0,
+    run: async () => {
+      await reset()
+      return downloadArchive({ repo, branch, token, workDir, subdirs: wanted, tolerantSubdirs })
+    },
+  })
+
+  const failures = []
+  for (const [index, step] of steps.entries()) {
+    if (index > 0 && step.delayMs > 0) await sleep(step.delayMs)
     try {
-      const cloned = await sparseCloneRepo({ repo, branch, subdir, token, workDir })
-      return { workDir, ...cloned, sparse: true }
-    } catch {
-      // Fall back to the archive path: no git, a partial-clone refusal, or a
-      // proxy that blocks the git endpoint all land here.
-      await rm(join(workDir, 'clone'), { recursive: true, force: true })
-      await rm(join(workDir, 'tree'), { recursive: true, force: true })
+      const tree = await trace.run(step.label, step.run)
+      logLine('info', `${label} 经「${step.label}」完成（${seconds(trace.steps[trace.steps.length - 1].ms)}，${tree.files} 个文件）`)
+      return { workDir, ...tree, sparse: step.label.startsWith('稀疏'), via: step.label, trace }
+    } catch (error) {
+      failures.push(error)
+      logLine('warn', `${label}「${step.label}」失败：${error instanceof Error ? error.message : String(error)}`)
+      // A wrong directory name cannot be fixed by trying another transport.
+      if (error?.permanent === true) break
     }
   }
+  await rm(workDir, { recursive: true, force: true }).catch(() => {})
+  const last = failures[failures.length - 1]
+  const detail = typeof last?.message === 'string' ? last.message : String(last)
+  // A permanent failure keeps its flag (and the offending directory) so the
+  // batched update can drop exactly one source instead of the whole group.
+  // The trace already quotes each stage's last lines, so a permanent failure
+  // does not repeat them again.
+  const error = last?.permanent === true
+    ? permanentError(`下载失败：${trace.summary()}`)
+    : new Error(`下载失败：${trace.summary()}${detail.length > 0 ? `（最后错误：${tailLines(detail)}）` : ''}`)
+  if (typeof last?.subdir === 'string') error.subdir = last.subdir
+  throw error
+}
+
+/**
+ * Fetch one repository through the provider tarball endpoint.
+ * @param {object} options - archive options.
+ * @param {object} options.repo - `parseRepoUrl` result.
+ * @param {string} options.branch - branch or tag name.
+ * @param {string} [options.token] - access token.
+ * @param {string} options.workDir - temporary directory owned by the caller.
+ * @returns {Promise<{extractDir: string, sha: string, digest: string, files: number}>} tree location and identity.
+ */
+async function downloadArchive({ repo, branch, token = '', workDir, subdirs, tolerantSubdirs = false }) {
   const extractDir = join(workDir, 'tree')
   await mkdir(extractDir, { recursive: true })
   let files = []
@@ -1014,7 +1421,7 @@ export async function downloadRepo({ repo, branch, subdir = '', token = '' } = {
     const archivePath = join(workDir, 'repo.tar.gz')
     await writeFile(archivePath, archive)
     try {
-      await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir], { timeout: GIT_TIMEOUT_MS })
+      await execFileAsync('tar', ['-xzf', archivePath, '-C', extractDir], { timeout: policy.downloadTimeoutMs })
     } catch (error) {
       await rm(workDir, { recursive: true, force: true })
       throw new Error(`解包失败：${error instanceof Error ? error.message : String(error)}`)
@@ -1034,6 +1441,15 @@ export async function downloadRepo({ repo, branch, subdir = '', token = '' } = {
     }
     archiveDigest = bundleDigest(files)
   }
+  const wanted = wantedSubdirs(subdirs)
+  let missing = []
+  if (wanted.length > 0) {
+    const roots = await readdir(extractDir, { withFileTypes: true })
+    const top = roots.find((entry) => entry.isDirectory())
+    if (top !== undefined) {
+      missing = await assertSubdirs(join(extractDir, top.name), wanted, branch, { tolerant: tolerantSubdirs })
+    }
+  }
   let sha = ''
   try {
     sha = await resolveRemoteSha({ repo, branch, token })
@@ -1041,7 +1457,9 @@ export async function downloadRepo({ repo, branch, subdir = '', token = '' } = {
     // A missing commit API must not block an install; fall back to a content hash.
     sha = `archive:${createHash('sha256').update(archiveDigest).digest('hex').slice(0, 16)}`
   }
-  return { workDir, extractDir, sha, digest: archiveDigest, files: files.length, sparse: false }
+  return missing.length > 0
+    ? { extractDir, sha, digest: archiveDigest, files: files.length, missing }
+    : { extractDir, sha, digest: archiveDigest, files: files.length }
 }
 
 /** Read every file under one directory into a flat list. */
@@ -1110,7 +1528,17 @@ async function installFromTree({ extractDir, subdir, overwrite, root, exclude = 
   if (typeof subdir === 'string' && subdir.length > 0) {
     base = join(base, ...subdir.split('/').filter((part) => part.length > 0 && part !== '.' && part !== '..'))
   }
-  const files = await readTree(base)
+  let files
+  try {
+    files = await readTree(base)
+  } catch (error) {
+    // A source naming a directory the repository does not have is a typo in the
+    // import form, not a download problem: name it instead of quoting ENOENT.
+    if (error?.code === 'ENOENT') {
+      throw new Error(`仓库中没有子目录 ${subdir.length > 0 ? subdir : '/'}`)
+    }
+    throw error
+  }
   const allBundles = bundlesFromTree(files)
   if (allBundles.length === 0) throw new Error('仓库里没有包含 SKILL.md 的技能目录')
   // Names the user deleted are never written back: an update must not resurrect
@@ -1205,39 +1633,254 @@ export async function updateGitSource({ source, token = '', root, exclude, force
   const repo = parseRepoUrl(source.url)
   const branch = source.branch ?? 'main'
   const blocked = Array.isArray(exclude) ? exclude : Array.isArray(source.excluded) ? source.excluded : []
-  const { workDir, extractDir, sha, digest } = await downloadRepo({ repo, branch, subdir: source.subdir ?? '', token })
+  // One `ls-remote` line answers "unchanged" before any download starts. The
+  // download path used to fetch first and compare afterwards, which spent a full
+  // clone on a source that had not moved.
+  if (!force && repo.provider === 'github') {
+    try {
+      const remote = await remoteShaViaGit({ repo, branch, token })
+      if (typeof source.sha === 'string' && source.sha === remote) {
+        logLine('info', `${source.label ?? source.id} 未变化（${remote.slice(0, 8)}），跳过下载`)
+        return { changed: false, source: { ...source, sha: remote }, installed: [], failures: [], digests: {} }
+      }
+    } catch {
+      // Unresolved remote (tag, blocked ls-remote, link down): the download below
+      // decides, and reports the real reason when it fails too.
+    }
+  }
+  const { workDir, extractDir, sha, digest, via } = await downloadRepo({ repo, branch, subdir: source.subdir ?? '', token })
   try {
     // `force` reinstalls even when the commit is unchanged: that is what
     // "恢复已排除" needs, since nothing upstream moved.
     if (!force && typeof source.sha === 'string' && source.sha.length > 0 && source.sha === sha) {
-      return { changed: false, source: { ...source, sha, digest }, installed: [], failures: [], digests: {} }
+      return { changed: false, via, source: { ...source, sha, digest }, installed: [], failures: [], digests: {} }
     }
-    const { installed, failures, digests } = await installFromTree({
-      extractDir,
-      subdir: source.subdir ?? '',
-      overwrite: true,
-      root,
-      exclude: blocked,
-    })
-    const now = new Date().toISOString()
-    // Skills that disappeared upstream must not linger in the pool.
-    const previous = Array.isArray(source.skills) ? source.skills : []
-    const gone = previous.filter((name) => !installed.includes(name))
-    for (const name of gone) {
-      const safe = slugify(name)
-      if (safe.length > 0) await rm(join(typeof root === 'string' && root.length > 0 ? root : librarySkillsRoot(), safe), { recursive: true, force: true })
+    const updated = await installSourceFromTree({ source, extractDir, sha, digest, blocked, root })
+    return { via, ...updated }
+  } finally {
+    await rm(workDir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Install one source from an already extracted repository tree.
+ *
+ * Split out of {@link updateGitSource} so the batched update can download a
+ * repository once and then install several of its sub-directories from the same
+ * tree.
+ *
+ * @param {object} options - install options.
+ * @param {object} options.source - stored source record.
+ * @param {string} options.extractDir - extracted tree directory.
+ * @param {string} options.sha - commit id the tree came from.
+ * @param {string} options.digest - digest recorded for the source.
+ * @param {string[]} options.blocked - skill names the user deleted.
+ * @param {string} [options.root] - library root override.
+ * @returns {Promise<object>} the update result, without the work directory.
+ */
+export async function installSourceFromTree({ source, extractDir, sha, digest, blocked = [], root }) {
+  const subdir = source.subdir ?? ''
+  const wanted = wantedSubdirs([subdir])
+  // The single top-level directory is whatever the tree produced: an archive
+  // unpacks as `<project>-<branch>`, a clone as `<project>`. Reading it back
+  // instead of recomputing the name keeps both routes on the same code path.
+  const roots = await readdir(extractDir, { withFileTypes: true })
+  const top = roots.find((entry) => entry.isDirectory())
+  if (top === undefined) throw new Error('仓库归档为空')
+  const base = join(extractDir, top.name)
+  const target = wanted.length > 0 ? join(base, ...wanted[0].split('/')) : base
+  try {
+    await stat(target)
+  } catch {
+    throw new Error(`子目录 ${subdir.length > 0 ? subdir : '/'} 在 ${source.branch ?? 'main'} 上不存在`)
+  }
+  // Each source tracks the digest of its own sub-directory: several sources of
+  // one repository share a commit but not a content hash.
+  let ownDigest = digest
+  try {
+    ownDigest = bundleDigest(await readTree(target))
+  } catch {
+    ownDigest = digest
+  }
+  const { installed, failures, digests } = await installFromTree({
+    extractDir,
+    subdir,
+    overwrite: true,
+    root,
+    exclude: blocked,
+  })
+  const now = new Date().toISOString()
+  // Skills that disappeared upstream must not linger in the pool.
+  const previous = Array.isArray(source.skills) ? source.skills : []
+  const gone = previous.filter((name) => !installed.includes(name))
+  const libraryRoot = typeof root === 'string' && root.length > 0 ? root : librarySkillsRoot()
+  for (const name of gone) {
+    const safe = slugify(name)
+    if (safe.length > 0) await rm(join(libraryRoot, safe), { recursive: true, force: true })
+  }
+  return {
+    changed: true,
+    installed,
+    failures,
+    digests,
+    removed: gone,
+    sha,
+    source: { ...source, sha, digest: ownDigest, skills: installed, updatedAt: now },
+  }
+}
+
+/**
+ * Group Git sources by repository and branch.
+ *
+ * One group is one clone: the sources of a group may install different
+ * sub-directories, but they share a provider, a project and a branch. A source
+ * that cannot be parsed is rejected instead of failing the whole run.
+ *
+ * @param {object[]} sources - stored source records.
+ * @returns {{groups: Array<{key: string, repo: object, branch: string, sources: object[]}>, rejected: Array<{source: object, error: string}>}} grouping result.
+ */
+export function groupGitSources(sources = []) {
+  const groups = new Map()
+  const rejected = []
+  for (const source of Array.isArray(sources) ? sources : []) {
+    if (source?.kind !== 'git') {
+      rejected.push({ source, error: '只有 Git 来源可以更新' })
+      continue
     }
-    return {
-      changed: true,
-      installed,
-      failures,
-      digests,
-      removed: gone,
-      source: { ...source, sha, digest, skills: installed, updatedAt: now },
+    let repo
+    try {
+      repo = parseRepoUrl(source.url)
+    } catch (error) {
+      rejected.push({ source, error: error instanceof Error ? error.message : String(error) })
+      continue
+    }
+    const branch = source.branch ?? 'main'
+    const key = [repo.provider, repo.project, branch].join('\u0000')
+    if (!groups.has(key)) groups.set(key, { key, repo, branch, sources: [] })
+    groups.get(key).sources.push(source)
+  }
+  return { groups: [...groups.values()], rejected }
+}
+
+/**
+ * Update several Git sources, cloning each repository at most once.
+ *
+ * Sources that point at the same `provider + project + branch` are one group:
+ * their sub-directories are checked out in a single clone and then installed one
+ * source at a time. A group whose stored commit ids all match the remote skips
+ * the download entirely.
+ *
+ * Each source is reported as soon as it is done (through `onResult`), never as
+ * one batch, because a slow link makes the whole run take minutes. A failure is
+ * per source: a missing sub-directory must not roll back its siblings.
+ *
+ * @param {object} options - batch options.
+ * @param {object[]} options.sources - stored Git source records.
+ * @param {Map<string,string>} [options.tokens] - access token per source id.
+ * @param {boolean} [options.force] - reinstall even when the commit is unchanged.
+ * @param {string} [options.root] - library root override.
+ * @param {Function} [options.onResult] - called with each source result as it lands.
+ * @returns {Promise<Array<object>>} one result per source, in completion order.
+ */
+export async function updateGitSources({ sources = [], tokens = new Map(), force = false, root, onResult } = {}) {
+  const tokenOf = (source) => (tokens instanceof Map ? tokens.get(source.id) ?? '' : tokens?.[source.id] ?? '')
+  const { groups, rejected } = groupGitSources(sources)
+  const rows = []
+  const emit = async (row) => {
+    rows.push(row)
+    if (typeof onResult === 'function') await onResult(row)
+  }
+  for (const { source, error } of rejected) {
+    await emit({ id: source?.id ?? '', changed: false, installed: [], failures: [], error })
+  }
+  for (const group of groups) {
+    let groupRows
+    try {
+      groupRows = await updateGitGroup({ ...group, tokenOf, force, root })
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      groupRows = group.sources.map((source) => ({
+        id: source.id,
+        changed: false,
+        installed: [],
+        failures: [],
+        error: detail,
+      }))
+    }
+    for (const row of groupRows) await emit(row)
+  }
+  return rows
+}
+
+/**
+ * Update the sources that share one repository and branch.
+ * @param {object} options - group options.
+ * @returns {Promise<Array<object>>} one result per source.
+ */
+async function updateGitGroup({ repo, branch, sources, tokenOf, force, root }) {
+  const label = `${repo.project}@${branch}`
+  const token = sources.map((source) => tokenOf(source)).find((value) => value.length > 0) ?? ''
+  // One lookup answers the whole group: every source here shares the branch head.
+  let remote = ''
+  if (!force) {
+    try {
+      remote = await resolveRemoteSha({ repo, branch, token })
+    } catch {
+      remote = ''
+    }
+  }
+  const pending = []
+  const rows = []
+  for (const source of sources) {
+    if (remote.length > 0 && typeof source.sha === 'string' && source.sha === remote) {
+      rows.push({ id: source.id, changed: false, installed: [], failures: [], source: { ...source, sha: remote } })
+      continue
+    }
+    pending.push(source)
+  }
+  if (pending.length === 0) return rows
+
+  // A directory the repository does not have is dropped from the batch instead
+  // of failing it: one typo must not cost its siblings their update, and asking
+  // the download to report it keeps the cost at one clone.
+  const subdirs = pending.map((source) => source.subdir ?? '')
+  const tree = await downloadRepo({ repo, branch, subdirs, token, tolerantSubdirs: true })
+  const missing = new Set(Array.isArray(tree.missing) ? tree.missing : [])
+  const { workDir, extractDir, sha, digest, via, trace } = tree
+  const remaining = pending.filter((source) => !missing.has(wantedSubdirs([source.subdir ?? ''])[0]))
+  for (const source of pending) {
+    if (!remaining.includes(source)) {
+      rows.push({
+        id: source.id,
+        changed: false,
+        installed: [],
+        failures: [],
+        error: `子目录 ${wantedSubdirs([source.subdir ?? ''])[0]} 在 ${branch} 上不存在`,
+      })
+    }
+  }
+  try {
+    logLine('info', `${label} 一次克隆安装 ${remaining.length} 个来源（${via}，${seconds(trace.steps[trace.steps.length - 1].ms)}）`)
+    for (const source of remaining) {
+      const blocked = Array.isArray(source.excluded) ? source.excluded : []
+      try {
+        const updated = await installSourceFromTree({ source, extractDir, sha, digest, blocked, root })
+        rows.push({ id: source.id, via, ...updated })
+      } catch (error) {
+        rows.push({
+          id: source.id,
+          changed: false,
+          installed: [],
+          failures: [],
+          via,
+          error: `${source.subdir ?? '/'}：${error instanceof Error ? error.message : String(error)}`,
+        })
+      }
     }
   } finally {
     await rm(workDir, { recursive: true, force: true })
   }
+  return rows
 }
 
 /**
