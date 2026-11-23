@@ -4510,45 +4510,16 @@ window.__ModuleLoader__.load({
         const configError = rowErrors[`mcp-config:${server}`]
         const configSaving = saving[`mcp-config:${server}`] === true
         const modeLabel = progressive ? TEXT.mcpInjectProgressive : TEXT.mcpInjectFull
+        // The description only feeds the progressive discover entry
+        // (src/disclosure.js describeService); under full injection nothing reads
+        // it, so the field is not rendered at all instead of inviting input that
+        // cannot take effect.
+        const showDescription = progressive
         return h(
           'div',
           { style: SX.mcpConfig },
-          h(
-            Field,
-            { label: TEXT.mcpDescription, hint: tf('mcpDescriptionHint', { count: MCP_DESCRIPTION_LIMIT }) },
-            h(
-              'div',
-              { style: S.row },
-              h('textarea', {
-                style: { ...S.textarea, flex: 1, minHeight: '58px' },
-                value: description,
-                maxLength: MCP_DESCRIPTION_LIMIT,
-                placeholder: TEXT.mcpDescriptionPlaceholder,
-                'aria-label': TEXT.mcpDescription,
-                onChange: (event) => updateMcpConfig(server, { description: event.target.value }),
-              }),
-              h(
-                'div',
-                { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' } },
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    style: S.buttonSmall,
-                    disabled: describeBusy,
-                    onClick: () => void generateMcpDescription(server),
-                  },
-                  describeBusy ? TEXT.mcpDescribing : TEXT.mcpDescribe,
-                ),
-                h('span', { style: S.fieldHint }, `${description.length}/${MCP_DESCRIPTION_LIMIT}`),
-              ),
-            ),
-          ),
-          // Generation and saving have separate failures; one must not hide the
-          // other when they happen close together.
-          describeError ? h('div', { style: SX.inlineError, role: 'alert' }, describeError) : null,
-          configError ? h('div', { style: SX.inlineError, role: 'alert' }, configError) : null,
-          discoverNotice ? h('div', { style: SX.inlineError, role: 'alert' }, discoverNotice) : null,
+          // The injection switch leads: the description below it exists only for
+          // the progressive mode, so the control it depends on comes first.
           h(
             'div',
             { style: SX.mcpConfigActions },
@@ -4575,6 +4546,47 @@ window.__ModuleLoader__.load({
             settings.mcpGate === false ? h('span', { style: S.badgeWarn }, TEXT.mcpGateOff) : null,
             configSaving ? h('span', { style: S.savingDot }, TEXT.savingItem) : null,
           ),
+          discoverNotice ? h('div', { style: SX.inlineError, role: 'alert' }, discoverNotice) : null,
+          // Generation and saving have separate failures; one must not hide the
+          // other when they happen close together. A generation error belongs to
+          // the description block, so it goes away with it.
+          !showDescription || !describeError
+            ? null
+            : h('div', { style: SX.inlineError, role: 'alert' }, describeError),
+          configError ? h('div', { style: SX.inlineError, role: 'alert' }, configError) : null,
+          showDescription
+            ? h(
+                Field,
+                { label: TEXT.mcpDescription, hint: tf('mcpDescriptionHint', { count: MCP_DESCRIPTION_LIMIT }) },
+                h(
+                  'div',
+                  { style: S.row },
+                  h('textarea', {
+                    style: { ...S.textarea, flex: 1, minHeight: '58px' },
+                    value: description,
+                    maxLength: MCP_DESCRIPTION_LIMIT,
+                    placeholder: TEXT.mcpDescriptionPlaceholder,
+                    'aria-label': TEXT.mcpDescription,
+                    onChange: (event) => updateMcpConfig(server, { description: event.target.value }),
+                  }),
+                  h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '4px' } },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        style: S.buttonSmall,
+                        disabled: describeBusy,
+                        onClick: () => void generateMcpDescription(server),
+                      },
+                      describeBusy ? TEXT.mcpDescribing : TEXT.mcpDescribe,
+                    ),
+                    h('span', { style: S.fieldHint }, `${description.length}/${MCP_DESCRIPTION_LIMIT}`),
+                  ),
+                ),
+              )
+            : null,
           renderMcpToolRows(server, entry),
           h('div', { style: SX.mcpHint }, TEXT.mcpHint),
         )

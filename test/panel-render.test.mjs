@@ -149,10 +149,34 @@ test('an MCP row renders its description and injection switch, with tools folded
   assert.ok(html.includes('Purpose description'), html)
   assert.ok(html.includes('AI generate'), html)
   assert.ok(html.includes('Progressive injection'), html)
+  // The switch leads the description: the description only feeds the
+  // progressive discover entry, so it renders below the control it depends on.
+  assert.ok(
+    html.indexOf('Tool injection') < html.indexOf('Purpose description'),
+    'the injection switch precedes the description',
+  )
+  // The stored text is still rendered once the field is visible.
+  assert.ok(html.includes('知识库检索'), html)
   // The per-tool block is collapsed by default: a 15-tool server must not push
   // the next member off-screen the moment its card renders.
   assert.equal(html.includes('mcp__kb__search'), false, 'the tool list is folded by default')
   assert.equal(html.includes('mcp__kb__gone'), false, 'the tool list is folded by default')
+})
+
+test('a full-injection member renders the switch without the purpose description', () => {
+  boardSeed = mcpBoard({ disclosure: 'full' })
+  const html = renderPanel()
+  assert.ok(html.includes('Tool injection: Full injection'), html)
+  // Nothing reads the description under full injection (only the progressive
+  // discover entry does), so the field, its AI generate button and its hint are
+  // not rendered at all — they would invite input that cannot take effect.
+  assert.equal(html.includes('Purpose description'), false, html)
+  assert.equal(html.includes('AI generate'), false, html)
+  assert.equal(html.includes('Used in the discover entry description'), false, html)
+  assert.equal(html.includes('/500'), false, html)
+  // The rest of the card stays: the tool list and the bottom hint.
+  assert.ok(html.includes('Tools'), html)
+  assert.ok(html.includes('Progressive injection hides tool schemas only'), html)
 })
 
 /** The per-tool catalog seed for the `kb` fixture (hook 19). */

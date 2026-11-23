@@ -131,8 +131,8 @@ $DSH_HOME/resource-pool/library/skills/<name>/SKILL.md
 dsh plugin --profile web add dsh-skill-pool
 
 # 本地开发：先从源码目录打包，再装真实包
-npm pack                      # → dsh-skill-pool-0.5.3.tgz
-plugin_manager(action: "install_bundle", target: "/path/to/dsh-skill-pool-0.5.3.tgz")
+npm pack                      # → dsh-skill-pool-0.5.4.tgz
+plugin_manager(action: "install_bundle", target: "/path/to/dsh-skill-pool-0.5.4.tgz")
 ```
 
 > 不要用 `link:` / 软链安装：Host 在 profile 目录下按 importer 路径做包解析，
@@ -336,6 +336,14 @@ Loader 行本身只存在于运行时，重启即消失；插件激活后会按 
   三件长写。React 会删除下一次渲染没给的 inline 长写，而没变的简写不会重新应用，于是
   Files → ZIP 切换时 `border-color` 被删掉、回落 `currentColor`，先选中的那个标签就留下一个
   文字色的 1px 框。切换逻辑里那句 `blur()` 也一并删掉（它从来不是焦点环问题）。
+
+### 0.5.4 面板顺序与描述显隐
+
+MCP 成员卡片里「工具注入」开关移到「用途描述」上方：描述只用于渐进注入的 `<server>_discover`
+入口文案（`src/disclosure.js` 的 `describeService`），所以它跟着自己依赖的开关走。成员处于
+`full`（完整注入）时，用途描述整块——label、文本框、字数、AI 生成、提示，以及生成失败提示——都不
+渲染；完整注入下没有任何代码读取它。切回 `progressive` 后原样出现，已保存文本在隐藏期间不提交、
+不清空。
 
 ### 已知边界
 
