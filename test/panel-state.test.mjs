@@ -275,6 +275,83 @@ test('normalizeEntry defaults missing MCP fields without widening a member', () 
   assert.deepEqual(invalid.tools['mcp__a__x'], { enabled: true, modes: [], workspaces: [] })
 })
 
+test('an unknown or missing mount state is never reported as ready', () => {
+  // The tracker only ever says mounting/ready/failed. Anything else - including a
+  // value a future Host might add - must read as "not mounted", because painting
+  // an unknown connection green was exactly how the panel used to lie.
+  const parsed = plugin.boardState.normalizeMount({
+    kb: { state: 'ready' },
+    fresh: { state: 'connecting' },
+    broken: { state: 'failed', error: 'boom' },
+    legacy: 'mounting',
+  })
+  assert.deepEqual(parsed, {
+    kb: { state: 'ready', error: '' },
+    fresh: { state: 'unmounted', error: '' },
+    broken: { state: 'failed', error: 'boom' },
+    legacy: { state: 'mounting', error: '' },
+  })
+  // A member the tracker has no entry for is not mounted either.
+  assert.equal(plugin.boardState.mountStateOf(parsed, 'kb'), 'ready')
+  assert.equal(plugin.boardState.mountStateOf(parsed, 'never-mounted'), 'unmounted')
+  assert.equal(plugin.boardState.mountStateOf({}, 'anything'), 'unmounted')
+})
+
+test('buildMcpUpdatePayload turns the editor draft into the update body', () => {
+  const build = plugin.boardState.buildMcpUpdatePayload
+  const ok = build({
+    server: 'kb',
+    name: ' kb2 ',
+    taken: ['other'],
+    transport: 'streamable-http',
+    url: ' https://example.com/mcp ',
+    headers: [
+      // Untouched secret: the placeholder keeps the stored value.
+      { key: 'Authorization', value: '', hadValue: true },
+      { key: 'X-New', value: 'plain', hadValue: false },
+      // A deleted row is simply absent from the draft.
+    ],
+  })
+  assert.equal(ok.error, undefined)
+  assert.deepEqual(ok.body, {
+    server: 'kb',
+    name: 'kb2',
+    definition: {
+      transport: 'streamable-http',
+      url: 'https://example.com/mcp',
+      headers: { Authorization: '__KEEP__', 'X-New': 'plain' },
+    },
+  })
+
+  const stdio = build({
+    server: 'kb',
+    name: 'kb',
+    transport: 'stdio',
+    command: 'node',
+    args: 'server.js\n\n  --port 1\n',
+    cwd: '/srv',
+    env: [{ key: 'TOKEN', value: '', hadValue: false }],
+  })
+  assert.equal(stdio.error, undefined)
+  assert.deepEqual(stdio.body.definition, {
+    transport: 'stdio',
+    command: 'node',
+    args: ['server.js', '  --port 1'],
+    cwd: '/srv',
+    env: {},
+  })
+
+  // Refusals are TEXT keys so the dialog can localize them.
+  assert.equal(build({ server: 'kb', name: '  ', transport: 'stdio', command: 'x' }).error, 'mcpNameRequired')
+  assert.equal(build({ server: 'kb', name: 'a__b', transport: 'stdio', command: 'x' }).error, 'mcpNameInvalid')
+  assert.equal(
+    build({ server: 'kb', name: 'dup', taken: ['dup'], transport: 'stdio', command: 'x' }).error,
+    'mcpNameTaken',
+  )
+  assert.equal(build({ server: 'kb', name: 'kb', transport: 'stdio', command: ' ' }).error, 'mcpCommandRequired')
+  assert.equal(build({ server: 'kb', name: 'kb', transport: 'streamable-http', url: '' }).error, 'mcpUrlRequired')
+})
+
 test('buildToolSaveBody sends clear or the full draft', () => {
   assert.deepEqual(plugin.boardState.buildToolSaveBody('alpha', 'mcp__alpha__x', { enabled: false, modes: ['standard'] }), {
     server: 'alpha',
@@ -292,6 +369,8 @@ test('buildToolSaveBody sends clear or the full draft', () => {
 
 test('the MCP helpers are exported for the panel and its tests', () => {
   assert.equal(typeof plugin.boardState.normalizeMcpTools, 'function')
+  assert.equal(typeof plugin.boardState.normalizeMount, 'function')
+  assert.equal(typeof plugin.boardState.mountStateOf, 'function')
   assert.equal(typeof plugin.boardState.buildToolSaveBody, 'function')
   assert.deepEqual(plugin.boardState.normalizeMcpTools({ 'mcp__a__x': {} }), {
     'mcp__a__x': { enabled: true, modes: [], workspaces: [] },

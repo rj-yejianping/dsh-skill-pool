@@ -28,11 +28,13 @@ import {
   newId,
   normalizeItemName,
   normalizePath,
+  redactMcpDefinition,
   removeItem,
   removeSource,
   setMcpConfig,
   setMcpToolConfig,
   StateReadError,
+  updateMcpMember,
   upsertGroup,
   upsertItem,
   upsertSource,
@@ -211,9 +213,10 @@ function publicMcpTools(raw) {
  * Project one MCP member onto the fields the Settings page may see.
  *
  * `definition` carries URLs, commands, headers and environment variables —
- * including `Authorization` tokens — and never belongs in a browser response.
- * An explicit allow-list (display configuration, activation scope and per-tool
- * switches) also keeps any future connection field from leaking by accident.
+ * including `Authorization` tokens. The panel needs the shape of that definition
+ * to offer an edit form, so it is projected through {@link redactMcpDefinition},
+ * which keeps every key and replaces every value with a `hasValue` flag. Raw
+ * values therefore still never enter a browser response.
  *
  * @param {unknown} member - stored MCP member.
  * @returns {object} browser-safe member.
@@ -228,6 +231,8 @@ export function publicMcpMember(member) {
     disclosure: DISCLOSURE_MODES.includes(source.disclosure) ? source.disclosure : 'full',
     tools: publicMcpTools(source.tools),
   }
+  const definition = redactMcpDefinition(source.definition)
+  if (definition !== undefined) out.definition = definition
   if (typeof source.installedAt === 'string' && source.installedAt.length > 0) out.installedAt = source.installedAt
   return out
 }
@@ -1013,6 +1018,65 @@ export function registerWebApi({
     } catch (error) {
       return saveFailure(error)
     }
+  }
+
+  /**
+   * POST /dsh-skill-pool/mcp/update — edit the identity and connection of one
+   * existing member, then mount it again in the background.
+   *
+   * Body: `{server, name?, definition?}`. `definition` is the form's view: the
+   * transport plus that transport's fields, with `MCP_SECRET_PLACEHOLDER` for any
+   * secret the user did not retype. Validation, placeholder resolution and the
+   * per-tool key migration all happen inside {@link updateMcpMember}, before the
+   * document is persisted, so a refused edit changes nothing.
+   *
+   * Unlike an import this route answers after the mount has *started*, not after
+   * it finished: an unreachable server must not hold the panel for the whole
+   * readiness window any more than it does on import.
+   */
+  const mcpUpdateRoute = async (request) => {
+    const body = await readBody(request)
+    const server = textOf(body.server)
+    if (server.length === 0) return failure('resource-pool/bad-server', '缺少 server')
+    const name = body.name === undefined ? server : textOf(body.name)
+    if (name.length === 0) return failure('resource-pool/bad-name', '名称不能为空')
+    if (body.definition !== undefined && !isObject(body.definition)) {
+      return failure('resource-pool/bad-definition', 'definition 必须是一个对象')
+    }
+    let state
+    try {
+      state = await store.update((current) => updateMcpMember(current, server, { name, definition: body.definition }))
+    } catch (error) {
+      return saveFailure(error)
+    }
+    const stored = isObject(state.mcp?.[name]) && isObject(state.mcp[name].definition) ? state.mcp[name].definition : null
+    // The Loader row is keyed by the server name, so a rename leaves the old
+    // connection running under the old key: its tools keep the old prefix and
+    // would be counted under a member that no longer exists.
+    if (server !== name) {
+      mounts.forget(server)
+      try {
+        await removeMcpServer(ctx, server)
+      } catch {
+        /* never created by the pool: there is no row to drop */
+      }
+    }
+    if (stored !== null) {
+      mountServer({
+        ctx,
+        serverName: name,
+        definition: stored,
+        mounts,
+        timeoutMs: probeTimeoutMs,
+        intervalMs: probeIntervalMs,
+        logger,
+        origin: 'edit',
+      })
+    }
+    return committed(state, {
+      servers: stored === null ? [] : [{ server: name, state: 'mounting' }],
+      mounts: mounts.status(),
+    })
   }
 
   /**
@@ -1851,6 +1915,7 @@ export function registerWebApi({
     ['/mcp/import', ['POST'], guarded(mcpImportRoute)],
     ['/mcp/remove', ['POST'], guarded(mcpRemoveRoute)],
     ['/mcp/config', ['POST'], guarded(mcpConfigRoute)],
+    ['/mcp/update', ['POST'], guarded(mcpUpdateRoute)],
     ['/mcp/tool', ['POST'], guarded(mcpToolRoute)],
     ['/mcp/tools', ['GET'], guarded(mcpToolsRoute)],
     ['/mcp/describe', ['POST'], guarded(mcpDescribeRoute)],

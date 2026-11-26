@@ -328,7 +328,17 @@ function itemExtras(kind, extra, base) {
 }
 
 /** Transports a stored MCP definition may name. */
-const MCP_TRANSPORTS = ['stdio', 'streamable-http']
+export const MCP_TRANSPORTS = ['stdio', 'streamable-http']
+
+/**
+ * Placeholder an edit form sends instead of a stored secret.
+ *
+ * The panel never receives `env`/`headers` values, only whether one exists. A
+ * field left untouched therefore travels back as this sentinel, which the store
+ * resolves against the previously stored value: an edit that changes a command
+ * cannot silently drop the `Authorization` header nobody re-typed.
+ */
+export const MCP_SECRET_PLACEHOLDER = '__KEEP__'
 
 /**
  * Normalize the stored connection definition of one MCP member.
@@ -369,6 +379,183 @@ export function cleanMcpDefinition(raw) {
   const cwd = optionalString(raw.cwd, 2048)
   if (cwd.length > 0) out.cwd = cwd
   return Object.keys(out).length > 0 ? out : undefined
+}
+
+/**
+ * Project one stored connection definition onto the fields an edit form needs,
+ * replacing every secret value with an existence flag.
+ *
+ * Keys stay visible (an operator has to know that `GITHUB_TOKEN` is configured
+ * and which header carries it) but values never leave the Host: the panel only
+ * learns `hasValue`. Lists are used instead of maps so the form keeps the stored
+ * order and so two identical keys can never collapse.
+ *
+ * @param {unknown} raw - stored definition.
+ * @returns {{transport: string, serverName?: string, url?: string, command?: string, args?: string[], cwd?: string, env?: Array<{name: string, hasValue: boolean}>, headers?: Array<{name: string, hasValue: boolean}>}|undefined} redacted definition.
+ */
+export function redactMcpDefinition(raw) {
+  const definition = cleanMcpDefinition(raw)
+  if (definition === undefined) return undefined
+  const out = { transport: definition.transport ?? (typeof definition.url === 'string' ? 'streamable-http' : 'stdio') }
+  if (definition.serverName !== undefined) out.serverName = definition.serverName
+  if (definition.url !== undefined) out.url = definition.url
+  if (definition.command !== undefined) out.command = definition.command
+  if (definition.args !== undefined) out.args = [...definition.args]
+  if (definition.cwd !== undefined) out.cwd = definition.cwd
+  for (const key of ['env', 'headers']) {
+    const table = definition[key]
+    if (!isObject(table)) continue
+    out[key] = Object.entries(table).map(([name, value]) => ({
+      name,
+      hasValue: typeof value === 'string' && value.length > 0,
+    }))
+  }
+  return out
+}
+
+/**
+ * Resolve the secret placeholders of an incoming edit against the stored values.
+ *
+ * Rules, in the order the form can produce them: a placeholder keeps the stored
+ * value for that name (and drops the name when nothing was stored), any other
+ * string replaces it, and a name absent from the incoming table is deleted. The
+ * form deletes a row to delete a variable — never an empty field — so an
+ * accidental blank cannot wipe a credential.
+ *
+ * @param {unknown} stored - previous definition.
+ * @param {unknown} incoming - `{env?, headers?}` with values or placeholders.
+ * @returns {{env?: object, headers?: object}} resolved tables (absent when empty).
+ */
+export function resolveMcpSecretTables(stored, incoming) {
+  const previous = cleanMcpDefinition(stored) ?? {}
+  const provided = isObject(incoming) ? incoming : {}
+  const out = {}
+  for (const key of ['env', 'headers']) {
+    if (!isObject(provided[key])) continue
+    const before = isObject(previous[key]) ? previous[key] : {}
+    const table = {}
+    for (const [name, value] of Object.entries(provided[key])) {
+      if (typeof name !== 'string' || name.length === 0) continue
+      if (typeof value !== 'string') continue
+      if (value === MCP_SECRET_PLACEHOLDER) {
+        if (Object.hasOwn(before, name)) table[name] = before[name]
+        continue
+      }
+      if (value.length === 0) continue
+      table[name] = value
+    }
+    out[key] = table
+  }
+  return out
+}
+
+/**
+ * Validate a merged MCP definition, refusing what the loader could not mount.
+ *
+ * Runs before the document is persisted so a bad edit is a 400 instead of a
+ * member that mounts-and-fails twenty seconds later. The transport decides which
+ * half of the definition is allowed to exist; the other half is dropped by the
+ * caller, so a stdio service can never keep a stale URL.
+ *
+ * @param {unknown} raw - merged definition.
+ * @returns {{definition: object}|{error: string}} the cleaned definition, or the reason it is unusable.
+ */
+export function validateMcpDefinition(raw) {
+  const definition = cleanMcpDefinition(raw)
+  if (definition === undefined) return { error: '连接定义为空：需要 url（HTTP）或 command（stdio）' }
+  const transport = definition.transport
+  if (!MCP_TRANSPORTS.includes(transport)) return { error: "传输方式必须是 'stdio' 或 'streamable-http'" }
+  if (transport === 'streamable-http') {
+    if (typeof definition.url !== 'string' || definition.url.length === 0) {
+      return { error: 'streamable-http 传输需要 url' }
+    }
+    let parsed
+    try {
+      parsed = new URL(definition.url)
+    } catch {
+      return { error: 'url 无效' }
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { error: 'url 只支持 http/https' }
+    return { definition }
+  }
+  if (typeof definition.command !== 'string' || definition.command.length === 0) {
+    return { error: 'stdio 传输需要 command' }
+  }
+  return { definition }
+}
+
+/**
+ * Build the definition an edit form submitted, merged over what is stored.
+ *
+ * `patch` is the form's view: the transport plus the fields of that transport.
+ * Fields of the other transport are cleared explicitly here rather than left to
+ * the loader, so switching stdio -> HTTP cannot leave a `command` behind that
+ * would make the stored definition ambiguous.
+ *
+ * @param {unknown} stored - previous definition.
+ * @param {unknown} patch - `{transport?, url?, command?, args?, cwd?, env?, headers?}`.
+ * @returns {object} candidate definition (unvalidated).
+ */
+export function mergeMcpDefinition(stored, patch) {
+  const previous = cleanMcpDefinition(stored) ?? {}
+  const provided = isObject(patch) ? patch : {}
+  const transport = MCP_TRANSPORTS.includes(provided.transport)
+    ? provided.transport
+    : MCP_TRANSPORTS.includes(previous.transport)
+      ? previous.transport
+      : typeof previous.url === 'string'
+        ? 'streamable-http'
+        : 'stdio'
+  const picked = { transport }
+  const strings = transport === 'streamable-http' ? ['url'] : ['command', 'cwd']
+  for (const key of strings) {
+    if (typeof provided[key] === 'string') {
+      const value = provided[key].trim()
+      if (value.length > 0) picked[key] = value
+    } else if (typeof previous[key] === 'string' && previous[key].length > 0) {
+      picked[key] = previous[key]
+    }
+  }
+  if (transport === 'stdio') {
+    if (Array.isArray(provided.args)) {
+      const args = provided.args.filter((arg) => typeof arg === 'string')
+      if (args.length > 0) picked.args = args
+    } else if (Array.isArray(previous.args) && previous.args.length > 0) {
+      picked.args = [...previous.args]
+    }
+  }
+  const tables = resolveMcpSecretTables(previous, provided)
+  for (const key of ['env', 'headers']) {
+    const wanted = transport === 'stdio' ? key === 'env' : key === 'headers'
+    if (!wanted) continue
+    if (isObject(tables[key]) && Object.keys(tables[key]).length > 0) picked[key] = tables[key]
+  }
+  return picked
+}
+
+/**
+ * Move one member's per-tool configuration to a new server name.
+ *
+ * The stored key is the public tool name (`mcp__<server>__<raw>`), so a rename
+ * would otherwise orphan every per-tool switch: the entries would neither apply
+ * nor appear anywhere the user could clear them. Foreign keys are kept verbatim —
+ * they belong to another server and were never this member's to rewrite.
+ *
+ * @param {unknown} tools - stored `tools` map.
+ * @param {string} from - previous server name.
+ * @param {string} to - new server name.
+ * @returns {Record<string, object>} migrated map.
+ */
+export function migrateMcpToolNames(tools, from, to) {
+  const source = normalizeMcpTools(tools)
+  if (from === to) return source
+  const prefix = `mcp__${from}__`
+  const out = {}
+  for (const [key, config] of Object.entries(source)) {
+    const next = key.startsWith(prefix) ? `mcp__${to}__${key.slice(prefix.length)}` : key
+    out[next] = config
+  }
+  return normalizeMcpTools(out)
 }
 
 /** Normalize one pool member entry (deterministic: never invents a timestamp). */
@@ -1115,6 +1302,75 @@ export function setMcpConfig(state, server, patch) {
   }
   if (DISCLOSURE_MODES.includes(provided.disclosure)) member.disclosure = provided.disclosure
   return normalizeState({ ...state, mcp: { ...found.bucket, [found.key]: member } })
+}
+
+/**
+ * Apply an identity/connection edit to one MCP member.
+ *
+ * This is the only mutator that may rewrite `definition`, and it is deliberately
+ * narrow: it renames the member (migrating its per-tool keys), replaces the
+ * connection fields the form submitted — resolving secret placeholders against
+ * the stored ones — and leaves scope, description, disclosure and `installedAt`
+ * untouched.
+ *
+ * Every refusal is a typed error so the route can answer 400/404 instead of
+ * persisting a document it would then have to explain:
+ * - `resource-pool/unknown-server` (404) — no such member.
+ * - `resource-pool/bad-name` (400) — name unusable, or containing `__`, which
+ *   would collide with the `mcp__<server>__<tool>` prefix grammar.
+ * - `resource-pool/name-taken` (400) — another member already owns the name.
+ * - `resource-pool/bad-definition` (400) — the merged definition cannot mount.
+ *
+ * @param {object} state - normalized document.
+ * @param {unknown} server - current member name.
+ * @param {unknown} patch - `{name?, definition?: {transport?, url?, command?, args?, cwd?, env?, headers?}}`.
+ * @returns {object} normalized document with the edited member.
+ */
+export function updateMcpMember(state, server, patch) {
+  const found = findMcpMember(state, server)
+  if (found === null) {
+    throw Object.assign(new Error(`服务 ${server} 不存在`), {
+      code: 'resource-pool/unknown-server',
+      status: 404,
+    })
+  }
+  const provided = isObject(patch) ? patch : {}
+  const nextName = provided.name === undefined ? found.key : cleanName(provided.name)
+  if (nextName.length === 0) {
+    throw Object.assign(new Error('名称不合法：需以字母或数字开头，可含 . _ : -'), {
+      code: 'resource-pool/bad-name',
+      status: 400,
+    })
+  }
+  if (nextName.includes('__')) {
+    throw Object.assign(new Error('名称不能包含连续下划线（会与工具名前缀冲突）'), {
+      code: 'resource-pool/bad-name',
+      status: 400,
+    })
+  }
+  if (nextName !== found.key && Object.hasOwn(found.bucket, nextName)) {
+    throw Object.assign(new Error(`名称 ${nextName} 已被占用`), {
+      code: 'resource-pool/name-taken',
+      status: 400,
+    })
+  }
+  const merged = mergeMcpDefinition(found.member.definition, provided.definition)
+  const checked = validateMcpDefinition(merged)
+  if (checked.error !== undefined) {
+    throw Object.assign(new Error(checked.error), {
+      code: 'resource-pool/bad-definition',
+      status: 400,
+    })
+  }
+  const member = { ...found.member, definition: { ...checked.definition, serverName: nextName } }
+  // Only rewrite `tools` when the member already carried one: adding an empty
+  // map to a server that never had per-tool settings would be a visible change
+  // to a document that should have stayed as it was.
+  if (isObject(found.member.tools)) member.tools = migrateMcpToolNames(found.member.tools, found.key, nextName)
+  const bucket = { ...found.bucket }
+  delete bucket[found.key]
+  bucket[nextName] = member
+  return normalizeState({ ...state, mcp: bucket })
 }
 
 /**

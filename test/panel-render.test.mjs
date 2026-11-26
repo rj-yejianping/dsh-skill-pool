@@ -139,16 +139,32 @@ test('the settings Panel renders without undefined hook state', () => {
   assert.doesNotThrow(() => renderPanel())
 })
 
-test('an MCP row renders its description and injection switch, with tools folded away', () => {
+test('a collapsed MCP row shows only its state, name, tool count and scope', () => {
   boardSeed = mcpBoard()
+  hookSeeds = new Map()
   const html = renderPanel()
-  // `TEXT.cardMcp` (en) and the tool block title are the two anchors the brief
-  // names; the rest pin the new controls to the MCP row.
   assert.ok(html.includes('MCP servers'), html)
+  // The one-line row: the readiness badge replaced the old "no badge at all"
+  // case, and the tool count comes from the live inventory.
+  assert.ok(html.includes('Ready'), html)
+  assert.ok(html.includes('1 tools'), html)
+  assert.ok(html.includes('Progressive injection'), html)
+  // Everything explanatory is folded away until the row is opened: this is the
+  // whole point of the redesign, so it is asserted, not assumed.
+  assert.equal(html.includes('Purpose description'), false, html)
+  assert.equal(html.includes('AI generate'), false, html)
+  assert.equal(html.includes('知识库检索'), false, html)
+  assert.equal(html.includes('Progressive injection hides tool schemas only'), false, html)
+})
+
+test('an opened MCP row renders the injection switch, description and folded tools', () => {
+  boardSeed = mcpBoard()
+  hookSeeds = new Map([[20, 'kb']])
+  const html = renderPanel()
   assert.ok(html.includes('Tools'), html)
   assert.ok(html.includes('Purpose description'), html)
   assert.ok(html.includes('AI generate'), html)
-  assert.ok(html.includes('Progressive injection'), html)
+  assert.ok(html.includes('Tool injection'), html)
   // The switch leads the description: the description only feeds the
   // progressive discover entry, so it renders below the control it depends on.
   assert.ok(
@@ -157,14 +173,16 @@ test('an MCP row renders its description and injection switch, with tools folded
   )
   // The stored text is still rendered once the field is visible.
   assert.ok(html.includes('知识库检索'), html)
-  // The per-tool block is collapsed by default: a 15-tool server must not push
-  // the next member off-screen the moment its card renders.
+  // The per-tool block is still collapsed inside the detail panel: a 15-tool
+  // server must not push the next member off-screen.
   assert.equal(html.includes('mcp__kb__search'), false, 'the tool list is folded by default')
   assert.equal(html.includes('mcp__kb__gone'), false, 'the tool list is folded by default')
+  hookSeeds = new Map()
 })
 
 test('a full-injection member renders the switch without the purpose description', () => {
   boardSeed = mcpBoard({ disclosure: 'full' })
+  hookSeeds = new Map([[20, 'kb']])
   const html = renderPanel()
   assert.ok(html.includes('Tool injection: Full injection'), html)
   // Nothing reads the description under full injection (only the progressive
@@ -177,6 +195,7 @@ test('a full-injection member renders the switch without the purpose description
   // The rest of the card stays: the tool list and the bottom hint.
   assert.ok(html.includes('Tools'), html)
   assert.ok(html.includes('Progressive injection hides tool schemas only'), html)
+  hookSeeds = new Map()
 })
 
 /** The per-tool catalog seed for the `kb` fixture (hook 19). */
@@ -202,6 +221,7 @@ test('an opened tool row keeps its description folded until the name is clicked'
   hookSeeds = new Map([
     [6, { 'mcp-tools:kb': true }],
     [19, KB_CATALOG],
+    [20, 'kb'],
   ])
   const folded = renderPanel()
   assert.ok(folded.includes('mcp__kb__search'), folded)
@@ -214,6 +234,7 @@ test('an opened tool row keeps its description folded until the name is clicked'
   hookSeeds = new Map([
     [6, { 'mcp-tools:kb': true, 'mcp-tool-summary:kb:mcp__kb__search': true }],
     [19, KB_CATALOG],
+    [20, 'kb'],
   ])
   const opened = renderPanel()
   assert.ok(opened.includes('Search the knowledge base for a phrase.'), opened)
@@ -225,6 +246,7 @@ test('a tool without its own scope shows the MCP server scope as inherited', () 
   hookSeeds = new Map([
     [6, { 'mcp-tools:kb': true }],
     [19, KB_CATALOG],
+    [20, 'kb'],
   ])
   const html = renderPanel()
   // `mcp__kb__gone` has no explicit modes/workspaces, so both chips follow the
@@ -243,6 +265,7 @@ test('a tool of an unrestricted member carries no inherited tag', () => {
   hookSeeds = new Map([
     [6, { 'mcp-tools:kb': true }],
     [19, KB_CATALOG],
+    [20, 'kb'],
   ])
   const html = renderPanel()
   assert.equal((html.match(/\(from server\)/g) || []).length, 0, html)
@@ -251,7 +274,9 @@ test('a tool of an unrestricted member carries no inherited tag', () => {
 
 test('the MCP row warns when the MCP gate is off', () => {
   boardSeed = mcpBoard({ mcpGate: false })
+  hookSeeds = new Map([[20, 'kb']])
   const html = renderPanel()
+  hookSeeds = new Map()
   assert.ok(html.includes('MCP gate is off, progressive injection has no effect'), html)
 })
 
@@ -285,11 +310,13 @@ test('the MCP card explains an unavailable discover entry', () => {
     index: 19,
     value: { kb: { status: 'ready', error: '', tools: [], discover: { ok: false, reason: 'name-conflict' } } },
   }
+  hookSeeds = new Map([[20, 'kb']])
   const html = renderPanel()
   assert.ok(html.includes('Discover entry unavailable: name conflict'), html)
   // The member is already progressive: switching back to full must stay possible.
   assert.equal(injectionSwitch()?.props.disabled, false)
   hookSeed = null
+  hookSeeds = new Map()
 })
 
 test('a full-injection member whose discover entry cannot register cannot be switched to progressive', () => {
@@ -298,9 +325,11 @@ test('a full-injection member whose discover entry cannot register cannot be swi
     index: 19,
     value: { kb: { status: 'ready', error: '', tools: [], discover: { ok: false, reason: 'invalid-name' } } },
   }
+  hookSeeds = new Map([[20, 'kb']])
   renderPanel()
   const toggle = injectionSwitch()
   assert.ok(toggle, 'the injection switch renders')
   assert.equal(toggle.props.disabled, true, 'the switch would not work, so it is disabled')
   hookSeed = null
+  hookSeeds = new Map()
 })

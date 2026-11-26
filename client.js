@@ -99,6 +99,39 @@ window.__ModuleLoader__.load({
         mountMounting: '挂载中…',
         mountReady: '已就绪',
         mountFailed: '挂载失败',
+        mountUnmounted: '未挂载',
+        mcpMore: '更多操作',
+        mcpEdit: '编辑',
+        mcpEditTitle: '编辑 MCP 连接',
+        mcpEditSubtitle: '名称与连接方式在这里保存；作用域、注入方式和用途描述在资源行展开区即改即存。',
+        mcpName: '名称',
+        mcpNameHint: '改名会同时改变该服务所有工具的公开名（mcp__名称__工具），并同步迁移已有的工具级配置。',
+        mcpNameTaken: '名称已被占用',
+        mcpNameInvalid: '名称需以字母或数字开头，可含 . _ : -，且不能包含连续下划线',
+        mcpTransport: '传输方式',
+        mcpTransportStdio: 'stdio（本地命令）',
+        mcpTransportHttp: 'streamable-http（远程地址）',
+        mcpCommand: '命令',
+        mcpArgs: '参数',
+        mcpArgsHint: '一行一个参数，留空表示无参数。',
+        mcpCwd: '工作目录',
+        mcpUrl: '服务器地址',
+        mcpEnv: '环境变量',
+        mcpHeaders: '请求头',
+        mcpSecretKeep: '留空保留原值',
+        mcpSecretUnset: '未设置',
+        mcpSecretDeleteHint: '删除整行才会移除该变量；清空输入框表示保留原值。',
+        mcpAddPair: '新增一行',
+        mcpSave: '保存并重新连接',
+        mcpSaving: '保存中…',
+        mcpUpdated: '连接已更新，正在重新挂载',
+        mcpRediscover: '重新发现工具',
+        mcpConnect: '连接',
+        mcpNotMountedHint: '该服务尚未挂载，工具列表为空。',
+        mcpNameRequired: '名称不能为空',
+        mcpCommandRequired: 'stdio 传输需要命令',
+        mcpUrlRequired: 'streamable-http 传输需要服务器地址',
+        mcpToolsRefresh: '刷新工具',
         sourceFrom: '来源',
         sourceNone: '无来源',
         skillMissing: '（清单中已不存在，可能已被删除）',
@@ -335,6 +368,39 @@ window.__ModuleLoader__.load({
         mountMounting: 'Mounting…',
         mountReady: 'Ready',
         mountFailed: 'Mount failed',
+        mountUnmounted: 'Not mounted',
+        mcpMore: 'More actions',
+        mcpEdit: 'Edit',
+        mcpEditTitle: 'Edit MCP connection',
+        mcpEditSubtitle: 'The name and connection are saved here; scope, injection mode and purpose description save as you change them in the resource row.',
+        mcpName: 'Name',
+        mcpNameHint: 'Renaming also changes every public tool name of this server (mcp__name__tool) and migrates the existing per-tool configuration.',
+        mcpNameTaken: 'That name is already taken',
+        mcpNameInvalid: 'The name must start with a letter or digit, may contain . _ : - and cannot contain a double underscore',
+        mcpTransport: 'Transport',
+        mcpTransportStdio: 'stdio (local command)',
+        mcpTransportHttp: 'streamable-http (remote URL)',
+        mcpCommand: 'Command',
+        mcpArgs: 'Arguments',
+        mcpArgsHint: 'One argument per line; empty means none.',
+        mcpCwd: 'Working directory',
+        mcpUrl: 'Server URL',
+        mcpEnv: 'Environment variables',
+        mcpHeaders: 'Headers',
+        mcpSecretKeep: 'leave blank to keep',
+        mcpSecretUnset: 'not set',
+        mcpSecretDeleteHint: 'Only deleting the whole row removes a variable; clearing the field keeps the stored value.',
+        mcpAddPair: 'Add row',
+        mcpSave: 'Save and reconnect',
+        mcpSaving: 'Saving…',
+        mcpUpdated: 'Connection updated, re-mounting',
+        mcpRediscover: 'Rediscover tools',
+        mcpConnect: 'Connect',
+        mcpNotMountedHint: 'This server is not mounted yet, so it has no tool list.',
+        mcpNameRequired: 'Name cannot be empty',
+        mcpCommandRequired: 'stdio transport needs a command',
+        mcpUrlRequired: 'streamable-http transport needs a server URL',
+        mcpToolsRefresh: 'Refresh tools',
         sourceFrom: 'Source',
         sourceNone: 'No source',
         skillMissing: '(no longer in the inventory; it may have been deleted)',
@@ -553,7 +619,17 @@ window.__ModuleLoader__.load({
     // it reaches a route that would reject it with 400.
     const MCP_DESCRIPTION_LIMIT = 500
     const MCP_TOOL_KEY_LIMIT = 128
+    // Mirrors `MCP_SECRET_PLACEHOLDER` in `src/store.js`: an untouched secret field
+    // travels back as this sentinel so the Host keeps the stored value.
+    const MCP_SECRET_PLACEHOLDER = '__KEEP__'
     const MOUNT_POLL_MS = 1600
+    // The mount tracker's own vocabulary (`src/uploads.js`), plus the panel-local
+    // `unmounted`: a member with a definition that this Host process has not
+    // connected yet, which the tracker simply has no entry for.
+    const MOUNT_STATES = Object.freeze(['mounting', 'ready', 'failed', 'unmounted'])
+    // One expanded MCP row per workspace, remembered across page loads. Scoping it
+    // by workspace matters because the panel itself filters by workspace.
+    const MCP_OPEN_STORE = 'dsh-skill-pool:mcp-open'
     const MAX_UPLOAD_BYTES = 5 * 1024 * 1024
     const MAX_ZIP_BYTES = 20 * 1024 * 1024
 
@@ -739,6 +815,102 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Normalize the redacted connection definition the Host sends for one MCP
+     * member. Values are never part of it; `env`/`headers` arrive as
+     * `{name, hasValue}` pairs so the edit form can say "configured" without
+     * knowing the secret.
+     */
+    function normalizeMcpDefinition(raw) {
+      if (raw === null || raw === undefined) return null
+      const source = asObject(raw)
+      const pairs = (value) => {
+        const out = []
+        for (const row of asArray(value)) {
+          const item = asObject(row)
+          const name = asString(item.name)
+          if (name.length === 0) continue
+          out.push({ name, hasValue: item.hasValue === true })
+        }
+        return out
+      }
+      const out = { transport: source.transport === 'streamable-http' ? 'streamable-http' : 'stdio' }
+      for (const key of ['url', 'command', 'cwd']) {
+        const value = asString(source[key])
+        if (value.length > 0) out[key] = value
+      }
+      const args = asStringArray(source.args)
+      if (args.length > 0) out.args = args
+      const env = pairs(source.env)
+      if (env.length > 0) out.env = env
+      const headers = pairs(source.headers)
+      if (headers.length > 0) out.headers = headers
+      return out
+    }
+
+    /**
+     * Build the `/mcp/update` body from one editor draft.
+     *
+     * Pure on purpose: the dialog is a child component, and this package's test
+     * harness walks the element tree without rendering components, so the exact
+     * payload the form sends has to be assertable without a browser renderer.
+     * Returns `{error}` with a TEXT key when the draft cannot be submitted.
+     *
+     * Secret semantics: `hadValue` rows left blank travel as the keep-placeholder,
+     * and only a deleted row omits the key.
+     */
+    function buildMcpUpdatePayload(draft) {
+      const source = asObject(draft)
+      const server = asString(source.server)
+      const name = asString(source.name).trim()
+      if (name.length === 0) return { error: 'mcpNameRequired' }
+      if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(name) || name.includes('__')) {
+        return { error: 'mcpNameInvalid' }
+      }
+      const taken = asArray(source.taken).map((value) => asString(value)).filter((value) => value.length > 0)
+      if (taken.includes(name)) return { error: 'mcpNameTaken' }
+      const http = asString(source.transport) === 'streamable-http'
+      if (http && asString(source.url).trim().length === 0) return { error: 'mcpUrlRequired' }
+      if (!http && asString(source.command).trim().length === 0) return { error: 'mcpCommandRequired' }
+      const table = (rows) => {
+        const out = {}
+        for (const row of asArray(rows)) {
+          const item = asObject(row)
+          const key = asString(item.key).trim()
+          if (key.length === 0) continue
+          const value = asString(item.value)
+          if (value.length > 0) out[key] = value
+          else if (item.hadValue === true) out[key] = MCP_SECRET_PLACEHOLDER
+        }
+        return out
+      }
+      const definition = http
+        ? { transport: 'streamable-http', url: asString(source.url).trim(), headers: table(source.headers) }
+        : {
+            transport: 'stdio',
+            command: asString(source.command).trim(),
+            args: asString(source.args)
+              .split('\n')
+              .map((line) => line.replace(/\r$/, ''))
+              .filter((line) => line.trim().length > 0),
+            cwd: asString(source.cwd).trim(),
+            env: table(source.env),
+          }
+      return { body: { server, name, definition } }
+    }
+
+    /** Turn a redacted `[{name, hasValue}]` list into editable form rows. */
+    function pairRows(list) {
+      const rows = []
+      for (const item of asArray(list)) {
+        const row = asObject(item)
+        const key = asString(row.name)
+        if (key.length === 0) continue
+        rows.push({ key, value: '', hadValue: row.hasValue === true })
+      }
+      return rows
+    }
+
+    /**
      * Scope-only projection of a member. Row drafts carry exactly these keys:
      * copying the whole entry would let an unsaved scope draft restore stale
      * `description`/`disclosure`/`tools` over newer saved values on a reload.
@@ -767,6 +939,7 @@ window.__ModuleLoader__.load({
         description: '',
         disclosure: 'full',
         tools: {},
+        definition: null,
       }
     }
 
@@ -780,6 +953,9 @@ window.__ModuleLoader__.load({
         description: cleanPanelDescription(source.description),
         disclosure: source.disclosure === 'progressive' ? 'progressive' : 'full',
         tools: normalizeMcpTools(source.tools),
+        // Read-only: the Host sends the shape of the connection, never its
+        // secrets, and nothing in the row writes it back.
+        definition: normalizeMcpDefinition(source.definition),
       }
       return entry
     }
@@ -1081,8 +1257,11 @@ window.__ModuleLoader__.load({
         if (key.length === 0) continue
         const row = typeof value === 'string' ? { state: value } : asObject(value)
         const state = asString(row.state)
+        // Only the tracker's own words mean "ready". Anything else - including a
+        // value a newer Host might invent - is reported as not mounted, so the
+        // panel can never paint an unmounted server green.
         out[key] = {
-          state: state === 'mounting' || state === 'failed' ? state : 'ready',
+          state: MOUNT_STATES.includes(state) ? state : 'unmounted',
           error: asString(row.error),
         }
       }
@@ -1289,13 +1468,59 @@ window.__ModuleLoader__.load({
     function mountLabel(state) {
       if (state === 'mounting') return TEXT.mountMounting
       if (state === 'failed') return TEXT.mountFailed
+      if (state === 'unmounted') return TEXT.mountUnmounted
       return TEXT.mountReady
     }
 
+    /** The mount state of one server, defaulting to "not mounted". */
+    function mountStateOf(mounts, server) {
+      const row = asObject(mounts)[server]
+      const state = asString(asObject(row).state)
+      return MOUNT_STATES.includes(state) ? state : 'unmounted'
+    }
+
     function mountDotStyle(state) {
-      if (state === 'mounting') return S.dotMounting
+      if (state === 'mounting') return { ...S.dotMounting, animation: 'dsh-rp-pulse 1.2s ease-in-out infinite' }
       if (state === 'failed') return S.dotFailed
+      if (state === 'unmounted') return S.dot
       return S.dotReady
+    }
+
+    /**
+     * One-line scope summary: the first few labels plus a `+n` overflow marker.
+     *
+     * The row has to stay one line, so the full list is deliberately not printed
+     * there; the detail panel is one click away and shows the real selection.
+     */
+    function compactList(values, allLabel, labeler, limit) {
+      return summarizeList(values, allLabel, labeler, typeof limit === 'number' ? limit : 1)
+    }
+
+    /** Remember/forget the expanded MCP row of one workspace. */
+    function readMcpOpen(workspace) {
+      const key = asString(workspace) || '*'
+      try {
+        const raw = globalThis.localStorage ? globalThis.localStorage.getItem(MCP_OPEN_STORE) : null
+        if (typeof raw !== 'string' || raw.length === 0) return ''
+        return asString(asObject(JSON.parse(raw))[key])
+      } catch {
+        return ''
+      }
+    }
+
+    function writeMcpOpen(workspace, server) {
+      const key = asString(workspace) || '*'
+      try {
+        if (!globalThis.localStorage) return
+        const raw = globalThis.localStorage.getItem(MCP_OPEN_STORE)
+        const map = typeof raw === 'string' && raw.length > 0 ? asObject(JSON.parse(raw)) : {}
+        const next = { ...map }
+        if (asString(server).length > 0) next[key] = asString(server)
+        else delete next[key]
+        globalThis.localStorage.setItem(MCP_OPEN_STORE, JSON.stringify(next))
+      } catch {
+        /* private mode or no storage: remembering is a convenience, not a feature */
+      }
     }
 
     function statusLabel(status) {
@@ -2214,6 +2439,22 @@ window.__ModuleLoader__.load({
 
     function Modal(props) {
       const wide = props.wide === true
+      // Escape closes, and the first field takes focus on open: a form that opens
+      // with focus on nothing leaves the caret in the page behind it. Clicking the
+      // overlay does NOT close: losing a half-typed env table to a stray click is
+      // worse than one extra click on 关闭.
+      useEffect(() => {
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') return
+          if (props.busy === true) return
+          props.onClose()
+        }
+        if (typeof document !== 'undefined' && document.addEventListener) {
+          document.addEventListener('keydown', onKeyDown)
+          return () => document.removeEventListener('keydown', onKeyDown)
+        }
+        return undefined
+      }, [props.busy, props.onClose])
       return h(
         'div',
         { style: S.overlay, role: 'dialog', 'aria-modal': 'true', 'aria-label': asString(props.title) },
@@ -2484,6 +2725,45 @@ window.__ModuleLoader__.load({
         padding: '10px',
       },
       mcpHint: { fontSize: '11px', color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 },
+      // Compact row pieces: the row itself stays one line, so the name is a
+      // button that opens the detail panel and the menu is a bar, not a popup.
+      rowNameButton: { cursor: 'pointer', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      rowNameOff: { opacity: 0.55 },
+      menuTrigger: {
+        borderWidth: '1px',
+        borderStyle: 'solid',
+        borderColor: 'var(--rp-line)',
+        background: 'var(--rp-card-2)',
+        color: 'var(--dsw-alias-label-secondary)',
+        borderRadius: '999px',
+        padding: '0 8px',
+        lineHeight: '20px',
+        fontSize: '13px',
+        cursor: 'pointer',
+      },
+      menuBar: {
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: '6px',
+        border: '1px solid var(--rp-line)',
+        borderRadius: '8px',
+        background: 'var(--rp-card-2)',
+        padding: '6px 8px',
+      },
+      mcpDetail: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+        borderTop: '1px solid var(--rp-line)',
+        paddingTop: '10px',
+      },
+      editorSection: { display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 },
+      pairRow: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 },
+      pairKey: { width: '38%' },
+      pairValue: { flex: 1, minWidth: 0 },
+      pairNote: { fontSize: '11px', color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap' },
+      radioRow: { display: 'flex', flexWrap: 'wrap', gap: '10px' },
       resultBox: {
         display: 'flex',
         flexDirection: 'column',
@@ -2547,6 +2827,12 @@ window.__ModuleLoader__.load({
       // Per-server `GET /mcp/tools` result. Kept outside the board because it is
       // a derived catalog: the Host remains the authority for the board state.
       const [mcpToolCatalog, setMcpToolCatalog] = useState({})
+      // The one expanded MCP row (`''` = all folded) and which row's action menu
+      // is open. Both are panel-local: nothing about them belongs in the document.
+      const [mcpOpen, setMcpOpen] = useState('')
+      const [mcpMenu, setMcpMenu] = useState('')
+      // Server name whose edit dialog is open, or ''.
+      const [mcpEditor, setMcpEditor] = useState('')
       // Set right after `loadMcpTools` exists; a disclosure save uses it to
       // refresh the card's discover status (the callback is defined earlier).
       const loadMcpToolsRef = useRef(null)
@@ -3251,13 +3537,23 @@ window.__ModuleLoader__.load({
         [state.mcp],
       )
 
-      /** Load one server's tool catalog for the per-tool rows on demand. */
+      /**
+       * Load one server's tool catalog.
+       *
+       * The answer is only meaningful for the readiness the server had when the
+       * request was sent: `GET /mcp/tools` builds its list from the registered
+       * `mcp__<server>__*` schemas, so asking while the mount is still in flight
+       * legitimately returns an empty list. `mountState` is recorded next to the
+       * result so the effect below can tell "this server has no tools" apart from
+       * "nobody had mounted it yet when I asked".
+       */
       const loadMcpTools = useCallback(async (server) => {
         const name = asString(server)
         if (name.length === 0) return
+        const askedAt = mountStateOf(boardRef.current ? boardRef.current.mounts : {}, name)
         setMcpToolCatalog((current) => ({
           ...current,
-          [name]: { status: 'loading', error: '', tools: [], discover: null },
+          [name]: { ...asObject(current[name]), status: 'loading', error: '', tools: [], discover: null, mountState: askedAt },
         }))
         try {
           const payload = await request(`${API}/mcp/tools?server=${encodeURIComponent(name)}`, { method: 'GET' })
@@ -3280,7 +3576,7 @@ window.__ModuleLoader__.load({
             : null
           setMcpToolCatalog((current) => ({
             ...current,
-            [name]: { status: 'ready', error: '', tools, discover },
+            [name]: { status: 'ready', error: '', tools, discover, mountState: askedAt },
           }))
         } catch (cause) {
           // A catalog failure is shown in the card; there is no fake switch
@@ -3288,23 +3584,74 @@ window.__ModuleLoader__.load({
           if (!mounted.current) return
           setMcpToolCatalog((current) => ({
             ...current,
-            [name]: { status: 'error', error: messageOf(cause), tools: [], discover: null },
+            [name]: { status: 'error', error: messageOf(cause), tools: [], discover: null, mountState: askedAt },
           }))
         }
       }, [])
 
       loadMcpToolsRef.current = loadMcpTools
 
-      // The per-tool block is collapsed by default, but the card always shows
-      // the injection switch, whose "can this switch to progressive?" answer
-      // comes from the same request. So the catalog is read for every member
-      // once, not only for the block the user has opened.
+      /**
+       * Drop one server's catalog so the effect below reads it again.
+       *
+       * Used after every mutation that can change which tools exist (import,
+       * edit, rediscover): the cached answer belongs to the previous connection.
+       */
+      const invalidateMcpTools = useCallback((server) => {
+        const name = asString(server)
+        if (name.length === 0) return
+        setMcpToolCatalog((current) => {
+          if (!Object.hasOwn(current, name)) return current
+          const next = { ...current }
+          delete next[name]
+          return next
+        })
+      }, [])
+
+      // Read the catalog for every member once, and read it *again* whenever that
+      // member's readiness changed since the answer was produced. Without the
+      // second half, an import that answered while the server was still mounting
+      // cached an empty list forever: the card could show "8 tools" from the
+      // inventory while its folded block insisted there were none.
       useEffect(() => {
         if (!board) return
+        const stale = []
         for (const server of mcpNames) {
-          if (!mcpToolCatalog[server]) void loadMcpTools(server)
+          const entry = mcpToolCatalog[server]
+          const current = mountStateOf(mounts, server)
+          if (!entry) {
+            stale.push(server)
+            continue
+          }
+          if (entry.status === 'loading') continue
+          if (entry.mountState !== current) stale.push(server)
         }
-      }, [board, mcpNames, mcpToolCatalog, loadMcpTools])
+        for (const server of stale) void loadMcpTools(server)
+      }, [board, mcpNames, mounts, mcpToolCatalog, loadMcpTools])
+
+      // Restore the remembered expanded row once the workspace is known. The
+      // selection only ever names a member that still exists, so a stale entry
+      // from a deleted server collapses to nothing.
+      const mcpOpenRestored = useRef(false)
+      useEffect(() => {
+        if (!board || mcpOpenRestored.current) return
+        const stored = readMcpOpen(previewCwd)
+        mcpOpenRestored.current = true
+        if (stored.length > 0 && Object.hasOwn(asObject(state.mcp), stored)) setMcpOpen(stored)
+      }, [board, previewCwd, state.mcp])
+
+      const toggleMcpOpen = useCallback(
+        (server) => {
+          const name = asString(server)
+          setMcpOpen((current) => {
+            const next = current === name ? '' : name
+            writeMcpOpen(previewCwd, next)
+            return next
+          })
+          setMcpMenu('')
+        },
+        [previewCwd],
+      )
 
       const toggleMcpTools = useCallback((server) => {
         const key = `mcp-tools:${server}`
@@ -3617,7 +3964,20 @@ window.__ModuleLoader__.load({
             // Any GET already running must not restore the row from older data.
             boardRevisionRef.current += 1
 
-            const payload = await request(`${API}/item/remove`, { method: 'POST', body: { kind, name } })
+            // An MCP member also owns a Loader row and a mount record, so removal
+            // goes through the route that drops all three. A row the pool never
+            // created (or one already gone) must not block deleting the membership
+            // itself, hence the fallback to the scope-only route.
+            let payload
+            if (kind === MCP) {
+              try {
+                payload = await request(`${API}/mcp/remove`, { method: 'POST', body: { server: name } })
+              } catch {
+                payload = await request(`${API}/item/remove`, { method: 'POST', body: { kind, name } })
+              }
+            } else {
+              payload = await request(`${API}/item/remove`, { method: 'POST', body: { kind, name } })
+            }
             if (!mounted.current) return
             surfaceWarning(payload)
             boardRevisionRef.current += 1
@@ -3637,6 +3997,15 @@ window.__ModuleLoader__.load({
             }
             clearRowError(key)
             setConfirmItem('')
+            if (kind === MCP) {
+              // The catalog belongs to the connection that just went away, and the
+              // expanded row may have been that very member.
+              invalidateMcpTools(name)
+              if (mcpOpen === name) {
+                setMcpOpen('')
+                writeMcpOpen(previewCwd, '')
+              }
+            }
             const removedInfo = asObject(payload.removed)
             if (asString(removedInfo.warning).length > 0) setError(asString(removedInfo.warning))
             else flash(TEXT.itemRemoved)
@@ -3650,7 +4019,19 @@ window.__ModuleLoader__.load({
             if (mounted.current) setBusyKey('remove:' + key, false)
           }
         },
-        [clearRowError, flash, flushPending, loadBoard, markSaving, setBusyKey, setRowError, surfaceWarning],
+        [
+          clearRowError,
+          flash,
+          flushPending,
+          invalidateMcpTools,
+          loadBoard,
+          markSaving,
+          mcpOpen,
+          previewCwd,
+          setBusyKey,
+          setRowError,
+          surfaceWarning,
+        ],
       )
 
       const saveSettings = useCallback(
@@ -3812,6 +4193,75 @@ window.__ModuleLoader__.load({
           await loadBoard({ silent: true })
         },
         [flash, loadBoard],
+      )
+
+      /**
+       * Apply one committed `/mcp/update` answer.
+       *
+       * Both names are invalidated: a rename leaves a cached catalog under the old
+       * name that would otherwise be shown for a member that no longer exists.
+       */
+      const applyMcpUpdate = useCallback(
+        (payload, previousName) => {
+          const nextMounts = normalizeMount(payload.mounts || payload.mount)
+          const nextState = payload.state ? normalizeState(payload.state) : null
+          setBoard((current) =>
+            current
+              ? {
+                  ...current,
+                  state: nextState ? mergeMcpPendingDrafts(nextState) : current.state,
+                  mounts: { ...current.mounts, ...nextMounts },
+                }
+              : current,
+          )
+          invalidateMcpTools(previousName)
+          boardRevisionRef.current += 1
+          void loadBoardRef.current({ silent: true })
+        },
+        [invalidateMcpTools, mergeMcpPendingDrafts],
+      )
+
+      /** Mount one member again without changing its definition (menu → 连接). */
+      const remountMcp = useCallback(
+        async (server) => {
+          const name = asString(server)
+          if (name.length === 0) return
+          setBusyKey('mcp-connect:' + name, true)
+          clearRowError(`${MCP}:${name}`)
+          try {
+            const payload = await request(`${API}/mcp/update`, {
+              method: 'POST',
+              body: { server: name, name },
+            })
+            if (!mounted.current) return
+            surfaceWarning(payload)
+            applyMcpUpdate(payload, name)
+          } catch (cause) {
+            if (mounted.current) setRowError(`${MCP}:${name}`, messageOf(cause))
+          } finally {
+            if (mounted.current) setBusyKey('mcp-connect:' + name, false)
+          }
+        },
+        [applyMcpUpdate, clearRowError, setBusyKey, setRowError, surfaceWarning],
+      )
+
+      /** Save the edit dialog: identity plus connection, then re-mount. */
+      const saveMcpEdit = useCallback(
+        async (draft) => {
+          const body = asObject(draft)
+          const previousName = asString(body.server)
+          const payload = await request(`${API}/mcp/update`, { method: 'POST', body })
+          if (!mounted.current) return
+          surfaceWarning(payload)
+          applyMcpUpdate(payload, previousName)
+          const nextName = asString(body.name)
+          if (previousName !== nextName && nextName.length > 0) {
+            setMcpOpen(nextName)
+            writeMcpOpen(previewCwd, nextName)
+          }
+          flash(TEXT.mcpUpdated)
+        },
+        [applyMcpUpdate, flash, previewCwd, surfaceWarning],
       )
 
       // ------------------------------------------------------------ sources
@@ -4444,7 +4894,7 @@ window.__ModuleLoader__.load({
       }
 
       /** The collapsible per-tool block of one MCP member. */
-      function renderMcpToolRows(server, entry) {
+      function renderMcpToolRows(server, entry, mountState) {
         const catalog = mcpToolCatalog[server] || { status: 'idle', error: '', tools: [] }
         const configs = asObject(entry.tools)
         const listed = new Map()
@@ -4498,6 +4948,23 @@ window.__ModuleLoader__.load({
             h('span', { style: SX.groupName }, TEXT.mcpToolsTitle),
             h('span', { style: S.countBadge }, `${rows.length} ${TEXT.toolsUnit}`),
             loading ? h('span', { style: S.savingDot }, TEXT.mcpToolsLoading) : null,
+            // Rediscovery used to exist only as a 重试 button inside the error
+            // state, which made it unreachable exactly when a stale empty list was
+            // shown. It is a normal action now, available at any time.
+            h(
+              'button',
+              {
+                type: 'button',
+                style: S.buttonSmall,
+                disabled: loading,
+                onClick: (event) => {
+                  event.stopPropagation()
+                  invalidateMcpTools(server)
+                  void loadMcpTools(server)
+                },
+              },
+              TEXT.mcpToolsRefresh,
+            ),
           ),
           open
             ? failed
@@ -4512,7 +4979,15 @@ window.__ModuleLoader__.load({
                   ),
                 )
               : rows.length === 0
-                ? h('div', { style: S.empty }, loading ? TEXT.mcpToolsLoading : TEXT.mcpToolsEmpty)
+                ? h(
+                    'div',
+                    { style: S.empty },
+                    loading
+                      ? TEXT.mcpToolsLoading
+                      : mountState !== 'ready'
+                        ? TEXT.mcpNotMountedHint
+                        : TEXT.mcpToolsEmpty,
+                  )
                 : rows.map((row) => renderMcpToolRow(server, entry, row))
             : null,
         )
@@ -4615,22 +5090,229 @@ window.__ModuleLoader__.load({
                 ),
               )
             : null,
-          renderMcpToolRows(server, entry),
+          renderMcpToolRows(server, entry, mountStateOf(mounts, server)),
           h('div', { style: SX.mcpHint }, TEXT.mcpHint),
         )
       }
 
-      function renderItemRow(kind, name, isLast) {
-        const isMcp = kind === MCP
-        const entry = (isMcp ? state.mcp[name] : state.skills[name]) || blankEntry()
-        const info = isMcp ? mcpMeta.get(name) : skillMeta.get(name)
+      /**
+       * One MCP member as a compact row.
+       *
+       * At rest the row answers four questions in one line — is it connected, what
+       * is it called, how many tools does it have, what does it scope — with the
+       * enabled switch and a `. . .` menu at the end. Everything explanatory (the
+       * injection switch and its two hints, the purpose description, the per-tool
+       * rows) lives in the detail panel, which opens for one row at a time.
+       *
+       * Why one at a time: the previous card printed a textarea, two hint
+       * paragraphs and N tool rows per server, so a four-server pool was a wall of
+       * text in which the second server's state was invisible without scrolling.
+       */
+      function renderMcpRow(name, isLast) {
+        const entry = state.mcp[name] || blankEntry()
+        const info = mcpMeta.get(name)
+        const mountRow = asObject(mounts[name])
+        const mountState = mountStateOf(mounts, name)
+        const open = mcpOpen === name
+        const menuOpen = mcpMenu === name
+        const key = `${MCP}:${name}`
+        const confirming = confirmItem === key
+        const removeBusy = isBusy('remove:' + key)
+        const connecting = isBusy('mcp-connect:' + name)
+        const progressive = entry.disclosure === 'progressive'
+        const disabled = entry.enabled !== true
+        const modeLabels = new Map(inventory.modes.map((mode) => [mode.id, mode.name]))
+        const modeText = compactList(entry.modes, TEXT.allModes, (value) => modeLabels.get(value) || value)
+        const workspaceText = compactList(entry.workspaces, TEXT.allWorkspaces, (value) => baseName(value))
+        const toolCount = asNumber(info ? info.toolCount : 0, 0)
+        const mountError = mountState === 'failed' ? asString(mountRow.error) : ''
+        const scopeChip = (text, on, title) =>
+          h(
+            'span',
+            {
+              role: 'button',
+              tabIndex: 0,
+              style: { ...S.condChip, cursor: 'pointer', ...(on ? SX.condChipOn : null) },
+              title,
+              onClick: () => toggleMcpOpen(name),
+            },
+            text,
+          )
+        return h(
+          'div',
+          { style: { ...S.rowItem, ...(isLast ? S.rowItemLast : null) } },
+          h(
+            'div',
+            { style: S.rowMain },
+            h(
+              'div',
+              { style: S.rowText },
+              h(
+                'div',
+                { style: S.rowName },
+                h('span', { style: mountDotStyle(mountState), title: mountLabel(mountState), 'aria-label': mountLabel(mountState) }),
+                h(
+                  'span',
+                  {
+                    role: 'button',
+                    tabIndex: 0,
+                    style: { ...SX.rowNameButton, ...(disabled ? SX.rowNameOff : null) },
+                    title: open ? TEXT.groupCollapse : TEXT.groupExpand,
+                    onClick: () => toggleMcpOpen(name),
+                  },
+                  name,
+                ),
+                h(
+                  'span',
+                  {
+                    style: {
+                      ...S.badge,
+                      color: 'var(--rp-mcp)',
+                      background: 'var(--rp-mcp-weak)',
+                      borderColor: 'var(--rp-mcp-line)',
+                    },
+                  },
+                  `${toolCount} ${TEXT.toolsUnit}`,
+                ),
+                h('span', { style: S.badge }, mountLabel(mountState)),
+                connecting ? h('span', { style: S.savingDot }, TEXT.mountMounting) : null,
+              ),
+              mountError ? h('div', { style: SX.inlineError, role: 'alert' }, mountError) : null,
+            ),
+            h(
+              'div',
+              { style: S.rowActions },
+              scopeChip(`${TEXT.rowModes}: ${modeText}`, entry.modes.length > 0, TEXT.editConditions),
+              scopeChip(`${TEXT.rowWorkspaces}: ${workspaceText}`, entry.workspaces.length > 0, TEXT.editConditions),
+              scopeChip(
+                progressive ? TEXT.mcpInjectProgressive : TEXT.mcpInjectFull,
+                progressive,
+                progressive ? TEXT.mcpInjectProgressiveHint : TEXT.mcpInjectFullHint,
+              ),
+              h(Toggle, {
+                checked: entry.enabled === true,
+                label: name,
+                title: entry.enabled === true ? TEXT.enabled : TEXT.disabled,
+                onChange: (value) => updateEntry(MCP, name, { enabled: value }),
+              }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  style: SX.menuTrigger,
+                  'aria-label': TEXT.mcpMore,
+                  title: TEXT.mcpMore,
+                  'aria-expanded': menuOpen ? 'true' : 'false',
+                  onClick: () => setMcpMenu(menuOpen ? '' : name),
+                },
+                '\u22ef',
+              ),
+            ),
+          ),
+          menuOpen
+            ? h(
+                'div',
+                { style: SX.menuBar },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: S.buttonSmall,
+                    onClick: () => {
+                      setMcpMenu('')
+                      setMcpEditor(name)
+                    },
+                  },
+                  TEXT.mcpEdit,
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: S.buttonSmall,
+                    onClick: () => {
+                      setMcpMenu('')
+                      invalidateMcpTools(name)
+                      void loadMcpTools(name)
+                    },
+                  },
+                  TEXT.mcpRediscover,
+                ),
+                mountState === 'unmounted' || mountState === 'failed'
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        style: S.buttonSmall,
+                        disabled: connecting,
+                        onClick: () => {
+                          setMcpMenu('')
+                          void remountMcp(name)
+                        },
+                      },
+                      TEXT.mcpConnect,
+                    )
+                  : null,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: S.ghostDanger,
+                    disabled: removeBusy,
+                    onClick: () => {
+                      setMcpMenu('')
+                      setConfirmItem(key)
+                    },
+                  },
+                  removeBusy ? TEXT.removing : TEXT.removeItem,
+                ),
+              )
+            : null,
+          confirming
+            ? h(
+                'div',
+                { style: SX.confirmRow },
+                h('span', { style: SX.confirmText }, TEXT.deleteMcpConfirm),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: S.buttonDanger,
+                    disabled: removeBusy,
+                    onClick: () => void removeItem(MCP, name),
+                  },
+                  removeBusy ? TEXT.removing : TEXT.sourceDeleteYes,
+                ),
+                h(
+                  'button',
+                  { type: 'button', style: S.buttonSmall, onClick: () => setConfirmItem('') },
+                  TEXT.sourceDeleteCancel,
+                ),
+              )
+            : null,
+          open
+            ? h(
+                'div',
+                { style: SX.mcpDetail },
+                renderCondEditor(MCP, name, entry),
+                renderMcpConfig(name, entry),
+              )
+            : null,
+          rowErrors[key] ? h('div', { style: SX.rowError, role: 'alert' }, rowErrors[key]) : null,
+        )
+      }
+
+      /** One skill member row (groups, scope chips, enable switch, delete). */
+      function renderSkillRow(name, isLast) {
+        const kind = SKILL
+        const entry = state.skills[name] || blankEntry()
+        const info = skillMeta.get(name)
         const key = `${kind}:${name}`
         const open = expanded[key] === true
         const confirming = confirmItem === key
         const removeBusy = isBusy('remove:' + key)
-        const mountState = isMcp ? mounts[name] : null
         const modeLabels = new Map(inventory.modes.map((mode) => [mode.id, mode.name]))
-        const groupInfo = !isMcp && info && asString(info.groupKey).length > 0 ? state.groups[asString(info.groupKey)] || null : null
+        const groupInfo = info && asString(info.groupKey).length > 0 ? state.groups[asString(info.groupKey)] || null : null
         const inheritsModes = groupInfo !== null && entry.modesFrom === 'group'
         const inheritsWorkspaces = groupInfo !== null && entry.workspacesFrom === 'group'
         const effectiveModes = inheritsModes ? asStringArray(groupInfo.modes) : entry.modes
@@ -4656,38 +5338,16 @@ window.__ModuleLoader__.load({
                 'div',
                 { style: S.rowName },
                 h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, name),
-                isMcp && info
-                  ? h(
-                      'span',
-                      {
-                        style: {
-                          ...S.badge,
-                          color: 'var(--rp-mcp)',
-                          background: 'var(--rp-mcp-weak)',
-                          borderColor: 'var(--rp-mcp-line)',
-                        },
-                      },
-                      `${asNumber(info.toolCount, 0)} ${TEXT.toolsUnit}`,
-                    )
-                  : null,
-                isMcp && mountState ? h('span', { style: S.badge }, mountLabel(mountState.state)) : null,
-                !isMcp && sourceLabel ? h('span', { style: S.badge }, `${TEXT.sourceFrom}: ${sourceLabel}`) : null,
-                !isMcp && info && info.missing
-                  ? h('span', { style: { ...S.badge, ...S.badgeError } }, TEXT.missingFile)
-                  : null,
-                !isMcp && info && info.modelInvocable === false
-                  ? h('span', { style: S.badge }, TEXT.modelInvocableOff)
-                  : null,
+                sourceLabel ? h('span', { style: S.badge }, `${TEXT.sourceFrom}: ${sourceLabel}`) : null,
+                info && info.missing ? h('span', { style: { ...S.badge, ...S.badgeError } }, TEXT.missingFile) : null,
+                info && info.modelInvocable === false ? h('span', { style: S.badge }, TEXT.modelInvocableOff) : null,
                 saving[key] === true ? h('span', { style: S.savingDot }, TEXT.savingItem) : null,
               ),
               // The description is intentionally not printed in the list: real skill
               // descriptions run for paragraphs, and a list of them stops being a
               // list. It is reachable on hover (the row carries it as its title).
               !info ? h('div', { style: S.rowDesc }, TEXT.skillMissing) : null,
-              isMcp && mountState && mountState.state === 'failed' && mountState.error
-                ? h('div', { style: SX.inlineError }, mountState.error)
-                : null,
-              !isMcp && info && info.missing ? h('div', { style: SX.inlineError }, TEXT.missingFileHint) : null,
+              info && info.missing ? h('div', { style: SX.inlineError }, TEXT.missingFileHint) : null,
             ),
             h(
               'div',
@@ -4745,7 +5405,7 @@ window.__ModuleLoader__.load({
             ? h(
                 'div',
                 { style: SX.confirmRow },
-                h('span', { style: SX.confirmText }, isMcp ? TEXT.deleteMcpConfirm : TEXT.deleteSkillConfirm),
+                h('span', { style: SX.confirmText }, TEXT.deleteSkillConfirm),
                 h(
                   'button',
                   {
@@ -4764,9 +5424,6 @@ window.__ModuleLoader__.load({
               )
             : null,
           open ? renderCondEditor(kind, name, entry) : null,
-          // The new MCP block goes after the existing row actions and condition
-          // editor so clicking 删除 / Modes still changes something adjacent.
-          isMcp ? renderMcpConfig(name, entry) : null,
           rowErrors[key] ? h('div', { style: SX.rowError, role: 'alert' }, rowErrors[key]) : null,
         )
       }
@@ -4906,7 +5563,7 @@ window.__ModuleLoader__.load({
           folded
             ? null
             : row.names.map((name, index) =>
-                safeNode(`skill:${name}`, () => renderItemRow(SKILL, name, index === row.names.length - 1)),
+                safeNode(`skill:${name}`, () => renderSkillRow(name, index === row.names.length - 1)),
               ),
         )
       }
@@ -4941,7 +5598,7 @@ window.__ModuleLoader__.load({
           folded
             ? null
             : ungroupedSkills.map((name, index) =>
-                safeNode(`skill:${name}`, () => renderItemRow(SKILL, name, index === ungroupedSkills.length - 1)),
+                safeNode(`skill:${name}`, () => renderSkillRow(name, index === ungroupedSkills.length - 1)),
               ),
         )
       }
@@ -4976,7 +5633,7 @@ window.__ModuleLoader__.load({
             ? h('div', { style: SX.groupEmpty }, isMcp ? TEXT.groupEmptyMcp : TEXT.groupEmptySkills)
             : isMcp
               ? names.map((name, index) =>
-                  safeNode(`${kind}:${name}`, () => renderItemRow(kind, name, index === names.length - 1)),
+                  safeNode(`${kind}:${name}`, () => renderMcpRow(name, index === names.length - 1)),
                 )
               : renderSkillSections(),
         )
@@ -5337,6 +5994,19 @@ window.__ModuleLoader__.load({
         )
       }
 
+      function renderMcpEditor() {
+        if (asString(mcpEditor).length === 0) return null
+        const member = asObject(state.mcp)[mcpEditor]
+        if (member === undefined) return null
+        return h(EditMcpDialog, {
+          server: mcpEditor,
+          definition: asObject(member).definition,
+          taken: Object.keys(asObject(state.mcp)).filter((name) => name !== mcpEditor),
+          onSave: saveMcpEdit,
+          onClose: () => setMcpEditor(''),
+        })
+      }
+
       function renderDialog() {
         if (!dialog) return null
         return h(ImportDialog, {
@@ -5439,10 +6109,251 @@ window.__ModuleLoader__.load({
                   ),
             ),
         renderDialog(),
+        renderMcpEditor(),
       )
     }
 
     // ---------------------------------------------------------------- dialog
+
+    /**
+     * Edit the identity and connection of one existing MCP member.
+     *
+     * Deliberately narrow: this dialog owns the fields that require a reconnect
+     * (name, transport, command/url/env/headers). Scope, injection mode and the
+     * purpose description stay in the row's detail panel, where they keep saving
+     * as you type — moving them here would give one setting two sources of truth
+     * and one save path that is debounced while this one is transactional.
+     *
+     * Secret fields arrive empty with a `hasValue` flag: leaving one blank keeps
+     * the stored value, and only deleting the whole row removes it. The panel
+     * never sees the value itself.
+     */
+    function EditMcpDialog(props) {
+      const definition = asObject(props.definition)
+      const [name, setName] = useState(asString(props.server))
+      const [transport, setTransport] = useState(
+        definition.transport === 'streamable-http' ? 'streamable-http' : 'stdio',
+      )
+      const [url, setUrl] = useState(asString(definition.url))
+      const [command, setCommand] = useState(asString(definition.command))
+      const [cwd, setCwd] = useState(asString(definition.cwd))
+      const [args, setArgs] = useState(asStringArray(definition.args).join('\n'))
+      const [env, setEnv] = useState(() => pairRows(definition.env))
+      const [headers, setHeaders] = useState(() => pairRows(definition.headers))
+      const [busy, setBusy] = useState(false)
+      const [error, setError] = useState('')
+      const alive = useRef(true)
+
+      useEffect(() => {
+        alive.current = true
+        return () => {
+          alive.current = false
+        }
+      }, [])
+
+      const patchRows = (setRows) => (index, patch) => {
+        setRows((current) => current.map((row, at) => (at === index ? { ...row, ...patch } : row)))
+      }
+
+      const renderPairEditor = (label, hint, rows, setRows) =>
+        h(
+          Field,
+          { label, hint },
+          ...rows.map((row, index) =>
+            h(
+              'div',
+              { key: index, style: SX.pairRow },
+              h('input', {
+                style: { ...S.input, ...SX.pairKey },
+                value: row.key,
+                placeholder: 'NAME',
+                'aria-label': `${label} ${index + 1}`,
+                autoComplete: 'off',
+                spellCheck: false,
+                onChange: (event) => patchRows(setRows)(index, { key: event.target.value }),
+              }),
+              h('input', {
+                style: { ...S.input, ...SX.pairValue },
+                value: row.value,
+                type: 'text',
+                autoComplete: 'off',
+                spellCheck: false,
+                placeholder: row.hadValue ? TEXT.mcpSecretKeep : TEXT.mcpSecretUnset,
+                'aria-label': `${label} ${index + 1} value`,
+                onChange: (event) => patchRows(setRows)(index, { value: event.target.value }),
+              }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  style: S.buttonSmall,
+                  'aria-label': TEXT.removeItem,
+                  title: TEXT.removeItem,
+                  onClick: () => setRows((current) => current.filter((_, at) => at !== index)),
+                },
+                '\u00d7',
+              ),
+            ),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              style: S.buttonSmall,
+              onClick: () => setRows((current) => [...current, { key: '', value: '', hadValue: false }]),
+            },
+            TEXT.mcpAddPair,
+          ),
+        )
+
+      const submit = async () => {
+        setError('')
+        const built = buildMcpUpdatePayload({
+          server: props.server,
+          name,
+          taken: props.taken,
+          transport,
+          url,
+          command,
+          args,
+          cwd,
+          env,
+          headers,
+        })
+        if (built.error !== undefined) {
+          setError(t(built.error))
+          return
+        }
+        setBusy(true)
+        try {
+          await props.onSave(built.body)
+          if (alive.current) props.onClose()
+        } catch (cause) {
+          if (alive.current) setError(messageOf(cause))
+        } finally {
+          if (alive.current) setBusy(false)
+        }
+      }
+
+      const http = transport === 'streamable-http'
+      return h(
+        Modal,
+        {
+          title: TEXT.mcpEditTitle,
+          subtitle: TEXT.mcpEditSubtitle,
+          wide: true,
+          busy,
+          error,
+          onClose: props.onClose,
+          footer: [
+            h(
+              'button',
+              { key: 'cancel', type: 'button', style: S.buttonSmall, disabled: busy, onClick: props.onClose },
+              TEXT.cancel,
+            ),
+            h(
+              'button',
+              { key: 'save', type: 'button', style: S.buttonPrimary, disabled: busy, onClick: () => void submit() },
+              busy ? TEXT.mcpSaving : TEXT.mcpSave,
+            ),
+          ],
+        },
+        h(
+          Field,
+          { label: TEXT.mcpName, hint: TEXT.mcpNameHint },
+          h('input', {
+            style: S.input,
+            value: name,
+            autoFocus: true,
+            autoComplete: 'off',
+            spellCheck: false,
+            'aria-label': TEXT.mcpName,
+            onChange: (event) => setName(event.target.value),
+          }),
+        ),
+        h(
+          Field,
+          { label: TEXT.mcpTransport },
+          h(
+            'div',
+            { style: SX.radioRow },
+            ...[
+              ['stdio', TEXT.mcpTransportStdio],
+              ['streamable-http', TEXT.mcpTransportHttp],
+            ].map(([value, label]) =>
+              h(
+                'label',
+                { key: value, style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer' } },
+                h('input', {
+                  type: 'radio',
+                  name: 'mcp-transport',
+                  checked: transport === value,
+                  onChange: () => setTransport(value),
+                }),
+                label,
+              ),
+            ),
+          ),
+        ),
+        http
+          ? h(
+              Field,
+              { label: TEXT.mcpUrl },
+              h('input', {
+                style: S.input,
+                value: url,
+                autoComplete: 'off',
+                spellCheck: false,
+                placeholder: 'https://example.com/mcp',
+                'aria-label': TEXT.mcpUrl,
+                onChange: (event) => setUrl(event.target.value),
+              }),
+            )
+          : h(
+              React.Fragment,
+              null,
+              h(
+                Field,
+                { label: TEXT.mcpCommand },
+                h('input', {
+                  style: S.input,
+                  value: command,
+                  autoComplete: 'off',
+                  spellCheck: false,
+                  placeholder: 'npx',
+                  'aria-label': TEXT.mcpCommand,
+                  onChange: (event) => setCommand(event.target.value),
+                }),
+              ),
+              h(
+                Field,
+                { label: TEXT.mcpArgs, hint: TEXT.mcpArgsHint },
+                h('textarea', {
+                  style: { ...S.textarea, minHeight: '64px' },
+                  value: args,
+                  spellCheck: false,
+                  'aria-label': TEXT.mcpArgs,
+                  onChange: (event) => setArgs(event.target.value),
+                }),
+              ),
+              h(
+                Field,
+                { label: TEXT.mcpCwd },
+                h('input', {
+                  style: S.input,
+                  value: cwd,
+                  autoComplete: 'off',
+                  spellCheck: false,
+                  'aria-label': TEXT.mcpCwd,
+                  onChange: (event) => setCwd(event.target.value),
+                }),
+              ),
+            ),
+        http
+          ? renderPairEditor(TEXT.mcpHeaders, TEXT.mcpSecretDeleteHint, headers, setHeaders)
+          : renderPairEditor(TEXT.mcpEnv, TEXT.mcpSecretDeleteHint, env, setEnv),
+      )
+    }
 
     /** Single import dialog with four segments (files / ZIP / Git / MCP). */
     function ImportDialog(props) {
@@ -6015,6 +6926,9 @@ window.__ModuleLoader__.load({
         buildItemSaveBody,
         normalizeEntry,
         normalizeMcpTools,
+        normalizeMount,
+        mountStateOf,
+        buildMcpUpdatePayload,
         buildToolSaveBody,
         discoverUnavailableText,
         rowDraftOf,

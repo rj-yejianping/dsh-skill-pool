@@ -339,7 +339,8 @@ Fail-closed 增量：
 | POST | `/source/update-all` | `{ids?: string[], force?}` | `{ok, state, results:[{id,changed,installed,failures,via,sha,error?}]}` |
 | POST | `/source/delete` | `{id}` | `{ok, state, removed:[], skipped:[]}` |
 | POST | `/mcp/import` | `{payload, scope?}` | `{ok, state, servers, mounts}`（立即返回，后台挂载） |
-| POST | `/mcp/remove` | `{server}` | `{ok, state}` |
+| POST | `/mcp/remove` | `{server}` | `{ok, state}`（含 Loader 行与挂载记录的清理） |
+| POST | `/mcp/update` | `{server, name?, definition?:{transport, url?, command?, args?, cwd?, env?, headers?}}` | `{ok, state, servers, mounts}`（立即返回，后台重挂载）；400 `resource-pool/bad-server` / `bad-name` / `name-taken` / `bad-definition`；404 `unknown-server`。改名会迁移该成员的 `tools` 键前缀（`mcp__<旧>__*` → `mcp__<新>__*`），丢弃旧 Loader 行并重新挂载。`env`/`headers` 的值可以是占位符 `__KEEP__`，表示保留落盘值；不出现在表格里的键被删除。 |
 | GET | `/mounts` | — | `{ok, mounts}` |
 
 规则：
@@ -390,7 +391,7 @@ Fail-closed 增量：
 - `POST /source/delete` 在删除共享来源前，把被引用成员当前生效的 `enabled`/`modes`/`workspaces`
   物化为它自己的 `self` 值，再清除 `sourceId`；并发删除多个共享来源也不能把空条件变成"处处可用"。
 - `POST /item` **只编辑已存在的成员**：成员不存在（包括只改条件的请求）返回 400 `resource-pool/unknown-item`，不会新建成员；新建只由导入接口完成。这样删除期间迟到的保存不能把成员重新创建出来。
-- 所有返回 `state` 的响应（概览与全部写操作）都经过公开投影：MCP 成员只含 `enabled`、`modes`、`workspaces`、`installedAt`，**绝不包含 `definition`**（URL/命令/headers/env 中的凭据）。落盘状态仍保留 `definition` 供启动重挂载；投影只影响浏览器响应。
+- 所有返回 `state` 的响应（概览与全部写操作）都经过公开投影：MCP 成员只含 `enabled`、`modes`、`workspaces`、`description`、`disclosure`、`tools`、`installedAt`，以及**打码后的 `definition`**——`transport`/`url`/`command`/`args`/`cwd`/`serverName` 原样，`env`/`headers` 只给 `[{name, hasValue}]`。**任何 env/header 的值都不进浏览器响应**：落盘状态保留真值供重挂载，编辑表单用 `__KEEP__` 占位符表示"保留原值"，store 在落盘前解析回真值。改动这条契约的测试见 `test/web-api-mcp.test.mjs` 的 projection 用例。
 - `scope` 缺省为 `{modes:[],workspaces:[]}`。
 - `/mcp/import` 先同步校验定义（非法 ⇒ 400），**先把成员与 `definition` 落盘**，再后台挂载；`ready` 必须观测到 `mcp__<server>__*` 工具，20s 超时 ⇒ `failed`。
 - 状态文件权限为 `0600`：`definition.headers` 可能携带 `Authorization` 之类的令牌。

@@ -32,7 +32,7 @@ function fixtureState() {
         definition: {
           transport: 'streamable-http',
           url: 'http://secret',
-          headers: { Authorization: 'x' },
+          headers: { Authorization: 'Bearer alpha-secret-token' },
         },
         installedAt: '2026-11-01T00:00:00.000Z',
       },
@@ -115,7 +115,7 @@ async function apiHarness({ toolsUnavailable = false, discoverStatus, discoverPr
   }
 }
 
-test('public projection keeps config and drops the connection definition', () => {
+test('public projection keeps config and redacts the connection secrets', () => {
   const view = publicMcpMember({
     enabled: true,
     modes: [],
@@ -123,12 +123,17 @@ test('public projection keeps config and drops the connection definition', () =>
     description: 'd',
     disclosure: 'progressive',
     tools: {},
-    definition: { url: 'http://secret', headers: { Authorization: 'x' } },
+    definition: { url: 'http://visible-host/mcp', headers: { Authorization: 'Bearer alpha-secret-token' } },
   })
   assert.equal(view.description, 'd')
   assert.equal(view.disclosure, 'progressive')
-  assert.equal(view.definition, undefined)
-  assert.equal(JSON.stringify(view).includes('secret'), false)
+  // The shape travels so the edit form can prefill; the values do not.
+  assert.deepEqual(view.definition, {
+    transport: 'streamable-http',
+    url: 'http://visible-host/mcp',
+    headers: [{ name: 'Authorization', hasValue: true }],
+  })
+  assert.equal(JSON.stringify(view).includes('alpha-secret-token'), false)
 })
 
 test('public projection defaults description, disclosure and tools', () => {
@@ -144,6 +149,106 @@ test('public projection deep-copies per-tool config', () => {
   const view = publicMcpMember(source)
   view.tools['mcp__alpha__search'].modes.push('mutated')
   assert.deepEqual(source.tools['mcp__alpha__search'].modes, ['draft'])
+})
+
+test('POST /mcp/update renames a member, keeps its secrets and migrates tool keys', async () => {
+  const api = await apiHarness()
+  try {
+    const renamed = await api.call('POST', '/mcp/update', {
+      server: 'alpha',
+      name: 'alpha2',
+      definition: {
+        transport: 'streamable-http',
+        // The Panel never sees the URL? It does: only env/header values are
+        // secrets. The header travels back as a placeholder instead.
+        url: 'http://moved',
+        headers: { Authorization: '__KEEP__' },
+      },
+    })
+    assert.equal(renamed.ok, true)
+    assert.equal(renamed.state.mcp.alpha, undefined, 'the old key is gone')
+    // Per-tool configuration follows the rename instead of orphaning itself.
+    assert.deepEqual(renamed.state.mcp.alpha2.tools['mcp__alpha2__gone'], {
+      enabled: false,
+      modes: [],
+      workspaces: [],
+    })
+    assert.equal(Object.hasOwn(renamed.state.mcp.alpha2.tools, 'mcp__alpha__gone'), false)
+    // The response carries the definition shape, never the secret value.
+    assert.equal(JSON.stringify(renamed).includes('alpha-secret-token'), false)
+    assert.deepEqual(renamed.state.mcp.alpha2.definition.headers, [{ name: 'Authorization', hasValue: true }])
+
+    const persisted = await api.store.read({ fresh: true })
+    assert.equal(persisted.mcp.alpha2.definition.url, 'http://moved')
+    assert.equal(persisted.mcp.alpha2.definition.headers.Authorization, 'Bearer alpha-secret-token')
+    assert.equal(persisted.mcp.alpha2.definition.serverName, 'alpha2')
+    assert.equal(persisted.mcp.alpha, undefined)
+    // Scope, description and disclosure are not touched by an identity edit.
+    assert.equal(persisted.mcp.alpha2.description, '知识库')
+    assert.equal(persisted.mcp.alpha2.installedAt, '2026-11-01T00:00:00.000Z')
+  } finally {
+    await api.dispose()
+  }
+})
+
+test('POST /mcp/update refuses a taken name, an unusable definition and an unknown member', async () => {
+  const api = await apiHarness()
+  try {
+    const taken = await api.call('POST', '/mcp/update', { server: 'alpha', name: 'beta' })
+    assert.equal(taken.ok, false)
+    assert.equal(taken.error.code, 'resource-pool/name-taken')
+
+    const doubled = await api.call('POST', '/mcp/update', { server: 'alpha', name: 'a__b' })
+    assert.equal(doubled.ok, false)
+    assert.equal(doubled.error.code, 'resource-pool/bad-name')
+
+    const empty = await api.call('POST', '/mcp/update', {
+      server: 'alpha',
+      definition: { transport: 'stdio', command: '   ' },
+    })
+    assert.equal(empty.ok, false)
+    assert.equal(empty.error.code, 'resource-pool/bad-definition')
+
+    const badUrl = await api.call('POST', '/mcp/update', {
+      server: 'alpha',
+      definition: { transport: 'streamable-http', url: 'ftp://example.com' },
+    })
+    assert.equal(badUrl.ok, false)
+    assert.equal(badUrl.error.code, 'resource-pool/bad-definition')
+
+    const unknown = await api.call('POST', '/mcp/update', { server: 'ghost', name: 'ghost' })
+    assert.equal(unknown.ok, false)
+    assert.equal(unknown.error.code, 'resource-pool/unknown-server')
+
+    // A refused edit must not have written anything.
+    const persisted = await api.store.read({ fresh: true })
+    assert.equal(persisted.mcp.alpha.definition.url, 'http://secret')
+    assert.equal(persisted.mcp.beta.name, undefined)
+  } finally {
+    await api.dispose()
+  }
+})
+
+test('POST /mcp/update can switch transport and drop the other half of the definition', async () => {
+  const api = await apiHarness()
+  try {
+    const switched = await api.call('POST', '/mcp/update', {
+      server: 'alpha',
+      definition: { transport: 'stdio', command: 'node', args: ['server.js'], env: { TOKEN: 'new-secret' } },
+    })
+    assert.equal(switched.ok, true)
+    const persisted = await api.store.read({ fresh: true })
+    // The HTTP half is gone: a stdio service must not keep a stale URL that a
+    // later mount would have to guess about.
+    assert.equal(persisted.mcp.alpha.definition.url, undefined)
+    assert.equal(persisted.mcp.alpha.definition.headers, undefined)
+    assert.equal(persisted.mcp.alpha.definition.transport, 'stdio')
+    assert.deepEqual(persisted.mcp.alpha.definition.args, ['server.js'])
+    assert.equal(persisted.mcp.alpha.definition.env.TOKEN, 'new-secret')
+    assert.equal(JSON.stringify(switched).includes('new-secret'), false)
+  } finally {
+    await api.dispose()
+  }
 })
 
 test('GET /mcp/tools lists current tools plus preserved history', async () => {
@@ -212,12 +317,13 @@ test('POST /mcp/tool saves and clears one tool config', async () => {
     assert.equal(saved.ok, true)
     assert.equal(saved.state.mcp.alpha.tools['mcp__alpha__search'].enabled, false)
     assert.deepEqual(saved.state.mcp.alpha.tools['mcp__alpha__search'].modes, ['standard'])
-    // The browser projection never carries the connection definition ...
-    assert.equal(saved.state.mcp.alpha.definition, undefined)
+    // The browser projection carries the definition shape, never its secrets ...
+    assert.equal(JSON.stringify(saved.state).includes('alpha-secret-token'), false)
+    assert.deepEqual(saved.state.mcp.alpha.definition.headers, [{ name: 'Authorization', hasValue: true }])
     // ... and the serialized read-modify-write kept it on disk.
     const persisted = await api.store.read({ fresh: true })
     assert.equal(persisted.mcp.alpha.definition.url, 'http://secret')
-    assert.equal(persisted.mcp.alpha.definition.headers.Authorization, 'x')
+    assert.equal(persisted.mcp.alpha.definition.headers.Authorization, 'Bearer alpha-secret-token')
     assert.equal(persisted.mcp.alpha.installedAt, '2026-11-01T00:00:00.000Z')
     assert.equal(persisted.mcp.alpha.disclosure, 'full')
 
@@ -287,11 +393,10 @@ test('POST /mcp/config validates disclosure and description', async () => {
     assert.equal(ok.ok, true)
     assert.equal(ok.state.mcp.alpha.description, '知识库')
     assert.equal(ok.state.mcp.alpha.disclosure, 'progressive')
-    assert.equal(ok.state.mcp.alpha.definition, undefined)
-    assert.equal(JSON.stringify(ok).includes('secret'), false)
+    assert.equal(JSON.stringify(ok).includes('alpha-secret-token'), false)
 
     const persisted = await api.store.read({ fresh: true })
-    assert.equal(persisted.mcp.alpha.definition.headers.Authorization, 'x')
+    assert.equal(persisted.mcp.alpha.definition.headers.Authorization, 'Bearer alpha-secret-token')
     assert.equal(persisted.mcp.alpha.installedAt, '2026-11-01T00:00:00.000Z')
     assert.deepEqual(persisted.mcp.alpha.modes, [])
     assert.deepEqual(persisted.mcp.alpha.workspaces, [])

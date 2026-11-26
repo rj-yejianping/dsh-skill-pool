@@ -127,7 +127,7 @@ function byText(root, exact) {
 
 function click(node, text) {
   assert.equal(typeof node.props.onClick, 'function', `clickable: ${text}`)
-  node.props.onClick({ currentTarget: { blur() {} }, target: {} })
+  node.props.onClick({ currentTarget: { blur() {} }, target: {}, stopPropagation() {} })
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -135,6 +135,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 // ------------------------------------------------------------- network stub
 
 const calls = []
+/** Bodies POSTed to `/mcp/update`, in order. */
+const updates = []
 let boardState = {
   version: 4,
   settings: { enabled: true, mcpGate: true, gateDefaultSkills: false },
@@ -181,7 +183,7 @@ function boardPayload() {
       workspaces: [{ id: 'w1', name: 'workspace', path: '/workspace' }],
       defaultMode: 'standard',
     },
-    mounts: { kb: { state: 'ready' } },
+    mounts: mountsState,
     meta: { file: '/tmp/does-not-exist/state.json', version: 'review' },
   }
 }
@@ -189,6 +191,10 @@ function boardPayload() {
 let itemResponse = null
 /** Tool rows served by `GET /mcp/tools`. */
 let mcpToolRows = []
+/** Mount tracker answers served by the overview and `GET /mounts`. */
+let mountsState = { kb: { state: 'ready' } }
+/** When true, `GET /mcp/tools` answers 500 (the tools service is unreadable). */
+let toolsFailure = false
 /** Text served by `POST /mcp/describe`. */
 let describeText = ''
 
@@ -198,6 +204,16 @@ globalThis.fetch = async (url, init = {}) => {
   calls.push({ method, target, body: init.body })
   let payload
   if (target.includes('/mcp/tools')) {
+    if (toolsFailure) {
+      return {
+        ok: false,
+        status: 500,
+        json: async () => ({
+          ok: false,
+          error: { code: 'resource-pool/tools-unavailable', message: 'tool list unreadable' },
+        }),
+      }
+    }
     payload = {
       ok: true,
       server: 'kb',
@@ -225,6 +241,26 @@ globalThis.fetch = async (url, init = {}) => {
     if (body.disclosure !== undefined) next.disclosure = body.disclosure
     boardState = { ...boardState, mcp: { ...boardState.mcp, [body.server]: next } }
     payload = { ok: true, state: boardState }
+  } else if (target.includes('/mcp/remove')) {
+    const body = JSON.parse(init.body || '{}')
+    const mcp = { ...boardState.mcp }
+    delete mcp[body.server]
+    boardState = { ...boardState, mcp }
+    payload = { ok: true, state: boardState }
+  } else if (target.includes('/mcp/update')) {
+    const body = JSON.parse(init.body || '{}')
+    const mcp = { ...boardState.mcp }
+    const member = mcp[body.server]
+    delete mcp[body.server]
+    mcp[body.name] = member
+    boardState = { ...boardState, mcp }
+    updates.push(body)
+    payload = {
+      ok: true,
+      state: boardState,
+      mounts: mountsState,
+      servers: [{ server: body.name, state: 'mounting' }],
+    }
   } else if (target.includes('/mcp/describe')) {
     payload = { ok: true, description: describeText }
   } else if (target.includes('/item')) {
@@ -397,8 +433,19 @@ test('the MCP card saves an AI-generated description and inherits the member sco
   render()
   await sleep(40)
 
-  // Folded by default: the member card renders, its tool rows do not.
+  // Folded by default: the compact row renders, its detail panel does not.
   assert.equal(textOf(tree).includes('mcp__kb__search'), false, 'tools folded by default')
+  assert.equal(textOf(tree).includes('Purpose description'), false, 'detail panel folded by default')
+
+  // Opening the row is what reveals the injection switch, the description and
+  // the folded tool block.
+  const rowName = findAll(
+    tree,
+    (node) => node.props && node.props.role === 'button' && textOf(node).trim() === 'kb',
+  )[0]
+  assert.ok(rowName, 'the row name is the disclosure trigger')
+  click(rowName, 'row name')
+  await sleep(40)
 
   const toolsHead = findAll(
     tree,
@@ -459,4 +506,179 @@ test('the MCP card saves an AI-generated description and inherits the member sco
   const toolBody = JSON.parse(toolCall.body)
   assert.equal(toolBody.tool, 'mcp__kb__search')
   assert.deepEqual(toolBody.modes, ['standard'], 'the inherited value was copied, not dropped')
+})
+
+// ------------------------------------------------- mount readiness / catalog
+
+/** One MCP member with a connection definition and no saved tool config. */
+function mcpOnlyBoard(definition) {
+  boardState = {
+    ...boardState,
+    mcp: {
+      kb: {
+        enabled: true,
+        modes: [],
+        workspaces: [],
+        description: '',
+        disclosure: 'full',
+        tools: {},
+        ...(definition === undefined ? {} : { definition }),
+        installedAt: '2026-11-18T00:00:00.000Z',
+      },
+    },
+  }
+}
+
+/** First render plus the async board read it schedules. */
+async function boot() {
+  runtime.render = render
+  render()
+  await sleep(60)
+  rerender()
+  await sleep(60)
+}
+
+/**
+ * Put the tracker back to "ready" and let the panel observe it.
+ *
+ * Tests that drive a mount to `mounting` leave the 1.6 s `/mounts` poller
+ * running; settling it here keeps the file from hanging the event loop when an
+ * assertion fails mid-test.
+ */
+async function settleMounts() {
+  mountsState = { kb: { state: 'ready' } }
+  refreshBoard()
+  await sleep(60)
+}
+
+/** The element that folds the per-tool block of the opened MCP row. */
+function toolsHead() {
+  return findAll(
+    tree,
+    (node) => node.props && node.props.role === 'button' && textOf(node).includes('Tools'),
+  )[0]
+}
+
+/** The compact MCP row name (the disclosure trigger). */
+function mcpRowName(name) {
+  return findAll(
+    tree,
+    (node) => node.props && node.props.role === 'button' && textOf(node).trim() === name,
+  )[0]
+}
+
+/** Click the toolbar 刷新 button. */
+function refreshBoard() {
+  const button = byText(tree, 'Refresh')[0]
+  assert.ok(button, 'the toolbar refresh button rendered')
+  click(button, 'refresh')
+}
+
+test('a tool list answered while the server is still mounting is refetched once it is ready', async () => {
+  resetRuntime()
+  calls.length = 0
+  toolsFailure = false
+  mcpToolRows = []
+  mcpOnlyBoard(undefined)
+  mountsState = { kb: { state: 'mounting' } }
+  try {
+    await boot()
+
+    // Opening the row shows the real reason there are no tools: not mounted yet.
+    click(mcpRowName('kb'), 'row name')
+    await sleep(60)
+    click(toolsHead(), 'tools header')
+    await sleep(60)
+    assert.equal(textOf(tree).includes('mcp__kb__search'), false, 'no tools while mounting')
+    assert.ok(textOf(tree).includes('This server is not mounted yet'), textOf(tree))
+
+    // The mount finishes. A toolbar refresh is all the panel gets - no reload.
+    mountsState = { kb: { state: 'ready' } }
+    mcpToolRows = [
+      { name: 'mcp__kb__search', summary: 'Search the knowledge base.', registered: true, ambiguous: false },
+    ]
+    refreshBoard()
+    await sleep(240)
+
+    assert.ok(textOf(tree).includes('mcp__kb__search'), textOf(tree))
+    // The badge and the list come from the same truth now.
+    assert.ok(textOf(tree).includes('1 tools'), textOf(tree))
+    assert.equal(textOf(tree).includes('This server is not mounted yet'), false)
+  } finally {
+    await settleMounts()
+  }
+})
+
+test('a failed catalog read is not terminal: a readiness change refetches it', async () => {
+  resetRuntime()
+  calls.length = 0
+  toolsFailure = true
+  mcpToolRows = []
+  mcpOnlyBoard(undefined)
+  mountsState = { kb: { state: 'mounting' } }
+  try {
+    await boot()
+
+    click(mcpRowName('kb'), 'row name')
+    await sleep(60)
+    click(toolsHead(), 'tools header')
+    await sleep(80)
+    assert.ok(textOf(tree).includes('Could not read the tool list'), textOf(tree))
+
+    // The tools service comes back and the mount settles.
+    toolsFailure = false
+    mcpToolRows = [
+      { name: 'mcp__kb__search', summary: 'Search the knowledge base.', registered: true, ambiguous: false },
+    ]
+    mountsState = { kb: { state: 'ready' } }
+    refreshBoard()
+    await sleep(240)
+
+    assert.ok(textOf(tree).includes('mcp__kb__search'), textOf(tree))
+    assert.equal(textOf(tree).includes('Could not read the tool list'), false)
+  } finally {
+    await settleMounts()
+  }
+})
+
+test('the row menu opens the editor with the prefilled connection', async () => {
+  resetRuntime()
+  calls.length = 0
+  toolsFailure = false
+  mcpToolRows = []
+  mountsState = { kb: { state: 'ready' } }
+  mcpOnlyBoard({
+    transport: 'streamable-http',
+    url: 'https://example.com/mcp',
+    headers: [{ name: 'Authorization', hasValue: true }],
+  })
+  await boot()
+
+  // `. . .` opens the action bar; 编辑 opens the dialog.
+  const menu = findAll(
+    tree,
+    (node) => node.props && node.props['aria-label'] === 'More actions',
+  )[0]
+  assert.ok(menu, 'the row menu trigger rendered')
+  click(menu, 'menu')
+  await sleep(60)
+  const edit = byText(tree, 'Edit')[0]
+  assert.ok(edit, 'the edit action rendered')
+  click(edit, 'edit')
+  await sleep(60)
+
+  // The dialog is a component, so this harness sees the element rather than its
+  // fields: assert the props the panel handed it, and let the pure builder test
+  // (panel-state) cover the payload the form produces.
+  const editor = findAll(
+    tree,
+    (node) => node.props && node.props.server === 'kb' && typeof node.props.onSave === 'function',
+  )[0]
+  assert.ok(editor, 'the editor dialog element rendered')
+  assert.deepEqual(editor.props.definition, {
+    transport: 'streamable-http',
+    url: 'https://example.com/mcp',
+    headers: [{ name: 'Authorization', hasValue: true }],
+  })
+  assert.deepEqual(editor.props.taken, [], 'no other member can collide')
 })
