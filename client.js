@@ -627,9 +627,6 @@ window.__ModuleLoader__.load({
     // `unmounted`: a member with a definition that this Host process has not
     // connected yet, which the tracker simply has no entry for.
     const MOUNT_STATES = Object.freeze(['mounting', 'ready', 'failed', 'unmounted'])
-    // One expanded MCP row per workspace, remembered across page loads. Scoping it
-    // by workspace matters because the panel itself filters by workspace.
-    const MCP_OPEN_STORE = 'dsh-skill-pool:mcp-open'
     const MAX_UPLOAD_BYTES = 5 * 1024 * 1024
     const MAX_ZIP_BYTES = 20 * 1024 * 1024
 
@@ -1496,31 +1493,51 @@ window.__ModuleLoader__.load({
       return summarizeList(values, allLabel, labeler, typeof limit === 'number' ? limit : 1)
     }
 
-    /** Remember/forget the expanded MCP row of one workspace. */
-    function readMcpOpen(workspace) {
-      const key = asString(workspace) || '*'
-      try {
-        const raw = globalThis.localStorage ? globalThis.localStorage.getItem(MCP_OPEN_STORE) : null
-        if (typeof raw !== 'string' || raw.length === 0) return ''
-        return asString(asObject(JSON.parse(raw))[key])
-      } catch {
-        return ''
-      }
+    function summarizeList(values, allLabel, labeler, limit) {
+      const list = asStringArray(values)
+      if (list.length === 0) return allLabel
+      const labels = list.map((value) => (typeof labeler === 'function' ? labeler(value) : value))
+      const max = typeof limit === 'number' ? limit : 2
+      if (labels.length <= max) return labels.join(' / ')
+      return `${labels.slice(0, max).join(' / ')} +${labels.length - max}`
     }
 
-    function writeMcpOpen(workspace, server) {
-      const key = asString(workspace) || '*'
-      try {
-        if (!globalThis.localStorage) return
-        const raw = globalThis.localStorage.getItem(MCP_OPEN_STORE)
-        const map = typeof raw === 'string' && raw.length > 0 ? asObject(JSON.parse(raw)) : {}
-        const next = { ...map }
-        if (asString(server).length > 0) next[key] = asString(server)
-        else delete next[key]
-        globalThis.localStorage.setItem(MCP_OPEN_STORE, JSON.stringify(next))
-      } catch {
-        /* private mode or no storage: remembering is a convenience, not a feature */
-      }
+    function kindLabel(kind) {
+      if (kind === 'git') return TEXT.sourceKindGit
+      if (kind === 'zip') return TEXT.sourceKindZip
+      if (kind === 'files') return TEXT.sourceKindFiles
+      return TEXT.sourceKindUnknown
+    }
+
+    function mountLabel(state) {
+      if (state === 'mounting') return TEXT.mountMounting
+      if (state === 'failed') return TEXT.mountFailed
+      if (state === 'unmounted') return TEXT.mountUnmounted
+      return TEXT.mountReady
+    }
+
+    /** The mount state of one server, defaulting to "not mounted". */
+    function mountStateOf(mounts, server) {
+      const row = asObject(mounts)[server]
+      const state = asString(asObject(row).state)
+      return MOUNT_STATES.includes(state) ? state : 'unmounted'
+    }
+
+    function mountDotStyle(state) {
+      if (state === 'mounting') return { ...S.dotMounting, animation: 'dsh-rp-pulse 1.2s ease-in-out infinite' }
+      if (state === 'failed') return S.dotFailed
+      if (state === 'unmounted') return S.dot
+      return S.dotReady
+    }
+
+    /**
+     * One-line scope summary: the first few labels plus a `+n` overflow marker.
+     *
+     * The row has to stay one line, so the full list is deliberately not printed
+     * there; the detail panel is one click away and shows the real selection.
+     */
+    function compactList(values, allLabel, labeler, limit) {
+      return summarizeList(values, allLabel, labeler, typeof limit === 'number' ? limit : 1)
     }
 
     function statusLabel(status) {
@@ -2606,6 +2623,9 @@ window.__ModuleLoader__.load({
         transition: 'transform 120ms ease',
         userSelect: 'none',
       },
+      // Open section: the accent border plus the ▴ marker, while the filled
+      // background keeps meaning "this dimension is restricted".
+      condChipOpen: { borderColor: 'var(--rp-accent-line)', color: 'var(--dsw-alias-label-primary)' },
       inheritOn: {
         borderColor: 'var(--rp-accent-line)',
         background: 'var(--rp-accent-weak)',
@@ -2682,28 +2702,27 @@ window.__ModuleLoader__.load({
         borderTop: '1px solid var(--rp-line)',
         paddingTop: '12px',
       },
-      // MCP member card: display configuration sits above the per-tool rows so
-      // the row's enabled switch keeps its usual place on the right.
-      mcpConfig: {
+      // One section of an MCP row. Each section is its own disclosure, separated
+      // from the row and from its siblings by a hairline only.
+      mcpSection: {
         display: 'flex',
         flexDirection: 'column',
         gap: '8px',
-        border: '1px solid var(--rp-line)',
-        borderRadius: '8px',
-        background: 'var(--rp-card-2)',
-        padding: '10px',
+        borderTop: '1px solid var(--rp-line)',
+        paddingTop: '10px',
         minWidth: 0,
       },
-      mcpConfigActions: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 },
-      mcpToolBlock: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
-      mcpToolHead: {
+      mcpSectionHead: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 },
+      // A single-dimension scope editor: the chip that opened it decides which
+      // one, so the two-column grid of the skill row does not apply.
+      condPanelSingle: {
         display: 'flex',
-        alignItems: 'center',
-        flexWrap: 'wrap',
-        gap: '8px',
-        padding: '2px',
-        cursor: 'pointer',
-        minWidth: 0,
+        flexDirection: 'column',
+        gap: '10px',
+        background: 'var(--rp-card-2)',
+        border: '1px solid var(--rp-line)',
+        borderRadius: '8px',
+        padding: '10px',
       },
       mcpToolRow: {
         display: 'flex',
@@ -2750,13 +2769,6 @@ window.__ModuleLoader__.load({
         borderRadius: '8px',
         background: 'var(--rp-card-2)',
         padding: '6px 8px',
-      },
-      mcpDetail: {
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '10px',
-        borderTop: '1px solid var(--rp-line)',
-        paddingTop: '10px',
       },
       editorSection: { display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 },
       pairRow: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 },
@@ -2827,9 +2839,8 @@ window.__ModuleLoader__.load({
       // Per-server `GET /mcp/tools` result. Kept outside the board because it is
       // a derived catalog: the Host remains the authority for the board state.
       const [mcpToolCatalog, setMcpToolCatalog] = useState({})
-      // The one expanded MCP row (`''` = all folded) and which row's action menu
-      // is open. Both are panel-local: nothing about them belongs in the document.
-      const [mcpOpen, setMcpOpen] = useState('')
+      // Which row's action menu is open (`''` = none). Panel-local: nothing about
+      // it belongs in the document.
       const [mcpMenu, setMcpMenu] = useState('')
       // Server name whose edit dialog is open, or ''.
       const [mcpEditor, setMcpEditor] = useState('')
@@ -3629,35 +3640,6 @@ window.__ModuleLoader__.load({
         for (const server of stale) void loadMcpTools(server)
       }, [board, mcpNames, mounts, mcpToolCatalog, loadMcpTools])
 
-      // Restore the remembered expanded row once the workspace is known. The
-      // selection only ever names a member that still exists, so a stale entry
-      // from a deleted server collapses to nothing.
-      const mcpOpenRestored = useRef(false)
-      useEffect(() => {
-        if (!board || mcpOpenRestored.current) return
-        const stored = readMcpOpen(previewCwd)
-        mcpOpenRestored.current = true
-        if (stored.length > 0 && Object.hasOwn(asObject(state.mcp), stored)) setMcpOpen(stored)
-      }, [board, previewCwd, state.mcp])
-
-      const toggleMcpOpen = useCallback(
-        (server) => {
-          const name = asString(server)
-          setMcpOpen((current) => {
-            const next = current === name ? '' : name
-            writeMcpOpen(previewCwd, next)
-            return next
-          })
-          setMcpMenu('')
-        },
-        [previewCwd],
-      )
-
-      const toggleMcpTools = useCallback((server) => {
-        const key = `mcp-tools:${server}`
-        setExpanded((current) => ({ ...current, [key]: current[key] !== true }))
-      }, [])
-
       /** Per-tool description disclosure: closed until the row is opened. */
       const toggleMcpToolSummary = useCallback((server, tool) => {
         const key = `mcp-tool-summary:${server}:${tool}`
@@ -3997,15 +3979,8 @@ window.__ModuleLoader__.load({
             }
             clearRowError(key)
             setConfirmItem('')
-            if (kind === MCP) {
-              // The catalog belongs to the connection that just went away, and the
-              // expanded row may have been that very member.
-              invalidateMcpTools(name)
-              if (mcpOpen === name) {
-                setMcpOpen('')
-                writeMcpOpen(previewCwd, '')
-              }
-            }
+            // The catalog belongs to the connection that just went away.
+            if (kind === MCP) invalidateMcpTools(name)
             const removedInfo = asObject(payload.removed)
             if (asString(removedInfo.warning).length > 0) setError(asString(removedInfo.warning))
             else flash(TEXT.itemRemoved)
@@ -4026,8 +4001,6 @@ window.__ModuleLoader__.load({
           invalidateMcpTools,
           loadBoard,
           markSaving,
-          mcpOpen,
-          previewCwd,
           setBusyKey,
           setRowError,
           surfaceWarning,
@@ -4254,14 +4227,9 @@ window.__ModuleLoader__.load({
           if (!mounted.current) return
           surfaceWarning(payload)
           applyMcpUpdate(payload, previousName)
-          const nextName = asString(body.name)
-          if (previousName !== nextName && nextName.length > 0) {
-            setMcpOpen(nextName)
-            writeMcpOpen(previewCwd, nextName)
-          }
           flash(TEXT.mcpUpdated)
         },
-        [applyMcpUpdate, flash, previewCwd, surfaceWarning],
+        [applyMcpUpdate, flash, surfaceWarning],
       )
 
       // ------------------------------------------------------------ sources
@@ -4527,7 +4495,14 @@ window.__ModuleLoader__.load({
         )
       }
 
-      function renderCondEditor(kind, name, entry) {
+      /**
+       * The scope editor of one member.
+       *
+       * `dimension` renders only one half: the MCP row opens modes and workspaces
+       * from their own chips, so a click on 模式 must not also unfold 工作区. Skills
+       * keep the two-column form (`undefined`).
+       */
+      function renderCondEditor(kind, name, entry, dimension) {
         const isMcp = kind === MCP
         const info = isMcp ? undefined : skillMeta.get(name)
         const groupKey = info ? asString(info.groupKey) : ''
@@ -4573,9 +4548,7 @@ window.__ModuleLoader__.load({
             ),
           )
 
-        return h(
-          'div',
-          { style: S.condPanel },
+        const modesField = () =>
           h(
             Field,
             { label: TEXT.rowModes, hint: group ? TEXT.groupInheritFrom : TEXT.allModes },
@@ -4592,7 +4565,9 @@ window.__ModuleLoader__.load({
                   selectAllLabel: TEXT.selectAll,
                   clearAllLabel: TEXT.clearAll,
                 }),
-          ),
+          )
+
+        const workspacesField = () =>
           h(
             Field,
             { label: TEXT.rowWorkspaces, hint: group ? TEXT.groupInheritFrom : TEXT.allWorkspaces },
@@ -4627,8 +4602,11 @@ window.__ModuleLoader__.load({
                       workspacesFrom: 'self',
                     }),
                 }),
-          ),
-        )
+          )
+
+        if (dimension === 'modes') return h('div', { style: SX.condPanelSingle }, modesField())
+        if (dimension === 'workspaces') return h('div', { style: SX.condPanelSingle }, workspacesField())
+        return h('div', { style: S.condPanel }, modesField(), workspacesField())
       }
 
       /** One per-tool row: name, summary, enabled switch, scope and history marks. */
@@ -4893,8 +4871,13 @@ window.__ModuleLoader__.load({
         )
       }
 
-      /** The collapsible per-tool block of one MCP member. */
-      function renderMcpToolRows(server, entry, mountState) {
+      /**
+       * The per-tool rows of one MCP member.
+       *
+       * Opened by the row's left caret (the same affordance skill groups use), so
+       * there is no second fold inside: this whole panel *is* the expansion.
+       */
+      function renderMcpToolsPanel(server, entry, mountState) {
         const catalog = mcpToolCatalog[server] || { status: 'idle', error: '', tools: [] }
         const configs = asObject(entry.tools)
         const listed = new Map()
@@ -4922,29 +4905,14 @@ window.__ModuleLoader__.load({
           })
         }
         const rows = [...listed.values()]
-        // Collapsed by default: a 15-tool server would otherwise push the next
-        // member off-screen the moment the card appears.
-        const open = expanded[`mcp-tools:${server}`] === true
         const failed = catalog.status === 'error'
         const loading = catalog.status === 'loading'
         return h(
           'div',
-          { style: SX.mcpToolBlock },
+          { style: SX.mcpSection },
           h(
             'div',
-            {
-              style: SX.mcpToolHead,
-              role: 'button',
-              tabIndex: 0,
-              'aria-label': open ? TEXT.groupCollapse : TEXT.groupExpand,
-              title: open ? TEXT.groupCollapse : TEXT.groupExpand,
-              onClick: () => toggleMcpTools(server),
-            },
-            h(
-              'span',
-              { style: { ...SX.groupCaret, transform: open ? 'rotate(90deg)' : 'none' } },
-              '▸',
-            ),
+            { style: SX.mcpSectionHead },
             h('span', { style: SX.groupName }, TEXT.mcpToolsTitle),
             h('span', { style: S.countBadge }, `${rows.length} ${TEXT.toolsUnit}`),
             loading ? h('span', { style: S.savingDot }, TEXT.mcpToolsLoading) : null,
@@ -4957,8 +4925,7 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 style: S.buttonSmall,
                 disabled: loading,
-                onClick: (event) => {
-                  event.stopPropagation()
+                onClick: () => {
                   invalidateMcpTools(server)
                   void loadMcpTools(server)
                 },
@@ -4966,35 +4933,41 @@ window.__ModuleLoader__.load({
               TEXT.mcpToolsRefresh,
             ),
           ),
-          open
-            ? failed
+          failed
+            ? h(
+                'div',
+                { style: S.stack },
+                h('div', { style: SX.inlineError, role: 'alert' }, `${TEXT.mcpToolsFailed}: ${catalog.error}`),
+                h(
+                  'button',
+                  { type: 'button', style: S.buttonSmall, onClick: () => void loadMcpTools(server) },
+                  TEXT.retry,
+                ),
+              )
+            : rows.length === 0
               ? h(
                   'div',
-                  { style: S.stack },
-                  h('div', { style: SX.inlineError, role: 'alert' }, `${TEXT.mcpToolsFailed}: ${catalog.error}`),
-                  h(
-                    'button',
-                    { type: 'button', style: S.buttonSmall, onClick: () => void loadMcpTools(server) },
-                    TEXT.retry,
-                  ),
+                  { style: S.empty },
+                  loading
+                    ? TEXT.mcpToolsLoading
+                    : mountState !== 'ready'
+                      ? TEXT.mcpNotMountedHint
+                      : TEXT.mcpToolsEmpty,
                 )
-              : rows.length === 0
-                ? h(
-                    'div',
-                    { style: S.empty },
-                    loading
-                      ? TEXT.mcpToolsLoading
-                      : mountState !== 'ready'
-                        ? TEXT.mcpNotMountedHint
-                        : TEXT.mcpToolsEmpty,
-                  )
-                : rows.map((row) => renderMcpToolRow(server, entry, row))
-            : null,
+              : rows.map((row) => renderMcpToolRow(server, entry, row)),
         )
       }
 
-      /** Purpose description, injection mode and per-tool rows of one MCP member. */
-      function renderMcpConfig(server, entry) {
+      /**
+       * The injection section of one MCP member: the full/progressive switch, its
+       * hints and — only under progressive — the purpose description.
+       *
+       * Opened from the row's 注入 chip. The description lives here because
+       * nothing reads it under full injection (`src/disclosure.js`
+       * describeService), so it is not rendered at all there instead of inviting
+       * input that cannot take effect.
+       */
+      function renderMcpInjectPanel(server, entry) {
         const description = cleanPanelDescription(entry.description)
         const progressive = entry.disclosure === 'progressive'
         const catalog = mcpToolCatalog[server] || { status: 'idle', error: '', tools: [], discover: null }
@@ -5013,19 +4986,13 @@ window.__ModuleLoader__.load({
         const configError = rowErrors[`mcp-config:${server}`]
         const configSaving = saving[`mcp-config:${server}`] === true
         const modeLabel = progressive ? TEXT.mcpInjectProgressive : TEXT.mcpInjectFull
-        // The description only feeds the progressive discover entry
-        // (src/disclosure.js describeService); under full injection nothing reads
-        // it, so the field is not rendered at all instead of inviting input that
-        // cannot take effect.
         const showDescription = progressive
         return h(
           'div',
-          { style: SX.mcpConfig },
-          // The injection switch leads: the description below it exists only for
-          // the progressive mode, so the control it depends on comes first.
+          { style: SX.mcpSection },
           h(
             'div',
-            { style: SX.mcpConfigActions },
+            { style: SX.mcpSectionHead },
             h('span', { style: S.switchLabel }, `${TEXT.mcpInjectMode}: ${modeLabel}`),
             h(Toggle, {
               checked: progressive,
@@ -5051,8 +5018,7 @@ window.__ModuleLoader__.load({
           ),
           discoverNotice ? h('div', { style: SX.inlineError, role: 'alert' }, discoverNotice) : null,
           // Generation and saving have separate failures; one must not hide the
-          // other when they happen close together. A generation error belongs to
-          // the description block, so it goes away with it.
+          // other when they happen close together.
           !showDescription || !describeError
             ? null
             : h('div', { style: SX.inlineError, role: 'alert' }, describeError),
@@ -5090,30 +5056,31 @@ window.__ModuleLoader__.load({
                 ),
               )
             : null,
-          renderMcpToolRows(server, entry, mountStateOf(mounts, server)),
           h('div', { style: SX.mcpHint }, TEXT.mcpHint),
         )
       }
 
       /**
-       * One MCP member as a compact row.
+       * One MCP member as a compact row with independent, per-control sections.
        *
-       * At rest the row answers four questions in one line — is it connected, what
-       * is it called, how many tools does it have, what does it scope — with the
-       * enabled switch and a `. . .` menu at the end. Everything explanatory (the
-       * injection switch and its two hints, the purpose description, the per-tool
-       * rows) lives in the detail panel, which opens for one row at a time.
+       * The row itself is one line: caret / state dot / name / tool count / scope
+       * chip / scope chip / injection chip / enable switch / `. . .`. Every section
+       * has its own trigger, and each opens only itself:
        *
-       * Why one at a time: the previous card printed a textarea, two hint
-       * paragraphs and N tool rows per server, so a four-server pool was a wall of
-       * text in which the second server's state was invisible without scrolling.
+       * - left caret  → the per-tool rows (same affordance as a skill group's caret)
+       * - 模式 chip    → the modes editor
+       * - 工作区 chip  → the workspaces editor
+       * - 注入 chip    → the full/progressive switch and the purpose description
+       *
+       * An earlier revision had a single detail panel that opened everything at
+       * once; that is exactly the wall of text this redesign is meant to remove,
+       * so the sections are deliberately not chained.
        */
       function renderMcpRow(name, isLast) {
         const entry = state.mcp[name] || blankEntry()
         const info = mcpMeta.get(name)
         const mountRow = asObject(mounts[name])
         const mountState = mountStateOf(mounts, name)
-        const open = mcpOpen === name
         const menuOpen = mcpMenu === name
         const key = `${MCP}:${name}`
         const confirming = confirmItem === key
@@ -5126,18 +5093,37 @@ window.__ModuleLoader__.load({
         const workspaceText = compactList(entry.workspaces, TEXT.allWorkspaces, (value) => baseName(value))
         const toolCount = asNumber(info ? info.toolCount : 0, 0)
         const mountError = mountState === 'failed' ? asString(mountRow.error) : ''
-        const scopeChip = (text, on, title) =>
+        const modesKey = `mcp-modes:${name}`
+        const workspacesKey = `mcp-workspaces:${name}`
+        const injectKey = `mcp-inject:${name}`
+        const toolsKey = `mcp-tools:${name}`
+        const modesOpen = expanded[modesKey] === true
+        const workspacesOpen = expanded[workspacesKey] === true
+        const injectOpen = expanded[injectKey] === true
+        const toolsOpen = expanded[toolsKey] === true
+
+        const sectionChip = (text, options) =>
           h(
             'span',
             {
               role: 'button',
               tabIndex: 0,
-              style: { ...S.condChip, cursor: 'pointer', ...(on ? SX.condChipOn : null) },
-              title,
-              onClick: () => toggleMcpOpen(name),
+              'aria-expanded': options.open ? 'true' : 'false',
+              style: {
+                ...S.condChip,
+                cursor: 'pointer',
+                ...(options.restricted ? SX.condChipOn : null),
+                ...(options.open ? SX.condChipOpen : null),
+              },
+              title: options.title,
+              onClick: () => {
+                setMcpMenu('')
+                toggleExpanded(options.sectionKey)
+              },
             },
-            text,
+            `${text}${options.open ? ' ▴' : ' ▾'}`,
           )
+
         return h(
           'div',
           { style: { ...S.rowItem, ...(isLast ? S.rowItemLast : null) } },
@@ -5150,15 +5136,39 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { style: S.rowName },
-                h('span', { style: mountDotStyle(mountState), title: mountLabel(mountState), 'aria-label': mountLabel(mountState) }),
+                // The tools trigger sits where a skill group's caret sits, so the
+                // two resource types are read the same way.
                 h(
                   'span',
                   {
                     role: 'button',
                     tabIndex: 0,
+                    'aria-label': toolsOpen ? TEXT.groupCollapse : TEXT.groupExpand,
+                    title: TEXT.mcpToolsTitle,
+                    style: { ...SX.groupCaret, transform: toolsOpen ? 'rotate(90deg)' : 'none' },
+                    onClick: () => {
+                      setMcpMenu('')
+                      toggleExpanded(toolsKey)
+                    },
+                  },
+                  '▸',
+                ),
+                h('span', { style: mountDotStyle(mountState), title: mountLabel(mountState), 'aria-label': mountLabel(mountState) }),
+                // The name toggles the same section as the caret: a reader who
+                // clicks the server name is asking "what is in here", not marking
+                // text.
+                h(
+                  'span',
+                  {
+                    role: 'button',
+                    tabIndex: 0,
+                    'aria-expanded': toolsOpen ? 'true' : 'false',
                     style: { ...SX.rowNameButton, ...(disabled ? SX.rowNameOff : null) },
-                    title: open ? TEXT.groupCollapse : TEXT.groupExpand,
-                    onClick: () => toggleMcpOpen(name),
+                    title: toolsOpen ? TEXT.groupCollapse : TEXT.groupExpand,
+                    onClick: () => {
+                      setMcpMenu('')
+                      toggleExpanded(toolsKey)
+                    },
                   },
                   name,
                 ),
@@ -5182,13 +5192,24 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { style: S.rowActions },
-              scopeChip(`${TEXT.rowModes}: ${modeText}`, entry.modes.length > 0, TEXT.editConditions),
-              scopeChip(`${TEXT.rowWorkspaces}: ${workspaceText}`, entry.workspaces.length > 0, TEXT.editConditions),
-              scopeChip(
-                progressive ? TEXT.mcpInjectProgressive : TEXT.mcpInjectFull,
-                progressive,
-                progressive ? TEXT.mcpInjectProgressiveHint : TEXT.mcpInjectFullHint,
-              ),
+              sectionChip(`${TEXT.rowModes}: ${modeText}`, {
+                sectionKey: modesKey,
+                open: modesOpen,
+                restricted: entry.modes.length > 0,
+                title: TEXT.editConditions,
+              }),
+              sectionChip(`${TEXT.rowWorkspaces}: ${workspaceText}`, {
+                sectionKey: workspacesKey,
+                open: workspacesOpen,
+                restricted: entry.workspaces.length > 0,
+                title: TEXT.editConditions,
+              }),
+              sectionChip(progressive ? TEXT.mcpInjectProgressive : TEXT.mcpInjectFull, {
+                sectionKey: injectKey,
+                open: injectOpen,
+                restricted: progressive,
+                title: progressive ? TEXT.mcpInjectProgressiveHint : TEXT.mcpInjectFullHint,
+              }),
               h(Toggle, {
                 checked: entry.enabled === true,
                 label: name,
@@ -5257,7 +5278,7 @@ window.__ModuleLoader__.load({
                   'button',
                   {
                     type: 'button',
-                    style: S.ghostDanger,
+                    style: S.buttonDanger,
                     disabled: removeBusy,
                     onClick: () => {
                       setMcpMenu('')
@@ -5290,14 +5311,10 @@ window.__ModuleLoader__.load({
                 ),
               )
             : null,
-          open
-            ? h(
-                'div',
-                { style: SX.mcpDetail },
-                renderCondEditor(MCP, name, entry),
-                renderMcpConfig(name, entry),
-              )
-            : null,
+          modesOpen ? renderCondEditor(MCP, name, entry, 'modes') : null,
+          workspacesOpen ? renderCondEditor(MCP, name, entry, 'workspaces') : null,
+          injectOpen ? renderMcpInjectPanel(name, entry) : null,
+          toolsOpen ? renderMcpToolsPanel(name, entry, mountState) : null,
           rowErrors[key] ? h('div', { style: SX.rowError, role: 'alert' }, rowErrors[key]) : null,
         )
       }

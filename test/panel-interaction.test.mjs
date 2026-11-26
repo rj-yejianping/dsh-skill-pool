@@ -433,28 +433,37 @@ test('the MCP card saves an AI-generated description and inherits the member sco
   render()
   await sleep(40)
 
-  // Folded by default: the compact row renders, its detail panel does not.
+  // Folded by default: the compact row renders, none of its sections do.
+  const descriptionField = () =>
+    findAll(tree, (node) => node.props && node.props['aria-label'] === 'Purpose description').length
   assert.equal(textOf(tree).includes('mcp__kb__search'), false, 'tools folded by default')
-  assert.equal(textOf(tree).includes('Purpose description'), false, 'detail panel folded by default')
+  assert.equal(descriptionField(), 0, 'injection section folded by default')
 
-  // Opening the row is what reveals the injection switch, the description and
-  // the folded tool block.
-  const rowName = findAll(
+  // The 注入 chip opens the switch and the description, and nothing else.
+  const injectChip = findAll(
     tree,
-    (node) => node.props && node.props.role === 'button' && textOf(node).trim() === 'kb',
+    (node) =>
+      node.props &&
+      node.props.role === 'button' &&
+      node.props['aria-expanded'] === 'false' &&
+      textOf(node).includes('Progressive injection'),
   )[0]
-  assert.ok(rowName, 'the row name is the disclosure trigger')
-  click(rowName, 'row name')
+  assert.ok(injectChip, 'the injection chip is a disclosure trigger')
+  click(injectChip, 'injection chip')
   await sleep(40)
+  assert.equal(descriptionField(), 1, 'the injection section opened')
+  assert.equal(textOf(tree).includes('mcp__kb__search'), false, 'the tools stay closed')
 
-  const toolsHead = findAll(
+  // The tool list has its own trigger — the row caret — so opening injection did
+  // not unfold it.
+  const caret = findAll(
     tree,
-    (node) => node.props && node.props.role === 'button' && textOf(node).includes('Tools'),
+    (node) => node.props && node.props.role === 'button' && node.props.title === 'Tools',
   )[0]
-  assert.ok(toolsHead, 'tools header rendered')
-  click(toolsHead, 'tools header')
-  await sleep(40)
-  assert.ok(textOf(tree).includes('mcp__kb__search'), 'the tool row appears after expanding')
+  assert.ok(caret, 'the row caret rendered')
+  click(caret, 'row caret')
+  await sleep(60)
+  assert.ok(textOf(tree).includes('mcp__kb__search'), 'the tool row appears after expanding the caret')
 
   // A second disclosure level: the row summary stays folded until the name is
   // clicked, so a long catalog stays a list.
@@ -551,19 +560,11 @@ async function settleMounts() {
   await sleep(60)
 }
 
-/** The element that folds the per-tool block of the opened MCP row. */
-function toolsHead() {
+/** The row caret that unfolds the per-tool rows (same affordance as a group). */
+function toolsCaret() {
   return findAll(
     tree,
-    (node) => node.props && node.props.role === 'button' && textOf(node).includes('Tools'),
-  )[0]
-}
-
-/** The compact MCP row name (the disclosure trigger). */
-function mcpRowName(name) {
-  return findAll(
-    tree,
-    (node) => node.props && node.props.role === 'button' && textOf(node).trim() === name,
+    (node) => node.props && node.props.role === 'button' && node.props.title === 'Tools',
   )[0]
 }
 
@@ -584,10 +585,8 @@ test('a tool list answered while the server is still mounting is refetched once 
   try {
     await boot()
 
-    // Opening the row shows the real reason there are no tools: not mounted yet.
-    click(mcpRowName('kb'), 'row name')
-    await sleep(60)
-    click(toolsHead(), 'tools header')
+    // The caret shows the real reason there are no tools: not mounted yet.
+    click(toolsCaret(), 'row caret')
     await sleep(60)
     assert.equal(textOf(tree).includes('mcp__kb__search'), false, 'no tools while mounting')
     assert.ok(textOf(tree).includes('This server is not mounted yet'), textOf(tree))
@@ -619,9 +618,7 @@ test('a failed catalog read is not terminal: a readiness change refetches it', a
   try {
     await boot()
 
-    click(mcpRowName('kb'), 'row name')
-    await sleep(60)
-    click(toolsHead(), 'tools header')
+    click(toolsCaret(), 'row caret')
     await sleep(80)
     assert.ok(textOf(tree).includes('Could not read the tool list'), textOf(tree))
 

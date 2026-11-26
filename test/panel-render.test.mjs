@@ -149,19 +149,18 @@ test('a collapsed MCP row shows only its state, name, tool count and scope', () 
   assert.ok(html.includes('Ready'), html)
   assert.ok(html.includes('1 tools'), html)
   assert.ok(html.includes('Progressive injection'), html)
-  // Everything explanatory is folded away until the row is opened: this is the
-  // whole point of the redesign, so it is asserted, not assumed.
+  // Everything explanatory is folded away until its own trigger is used: this is
+  // the whole point of the redesign, so it is asserted, not assumed.
   assert.equal(html.includes('Purpose description'), false, html)
   assert.equal(html.includes('AI generate'), false, html)
   assert.equal(html.includes('知识库检索'), false, html)
   assert.equal(html.includes('Progressive injection hides tool schemas only'), false, html)
 })
 
-test('an opened MCP row renders the injection switch, description and folded tools', () => {
+test('the injection chip opens only the injection section', () => {
   boardSeed = mcpBoard()
-  hookSeeds = new Map([[20, 'kb']])
+  hookSeeds = new Map([[6, { 'mcp-inject:kb': true }]])
   const html = renderPanel()
-  assert.ok(html.includes('Tools'), html)
   assert.ok(html.includes('Purpose description'), html)
   assert.ok(html.includes('AI generate'), html)
   assert.ok(html.includes('Tool injection'), html)
@@ -173,16 +172,16 @@ test('an opened MCP row renders the injection switch, description and folded too
   )
   // The stored text is still rendered once the field is visible.
   assert.ok(html.includes('知识库检索'), html)
-  // The per-tool block is still collapsed inside the detail panel: a 15-tool
-  // server must not push the next member off-screen.
-  assert.equal(html.includes('mcp__kb__search'), false, 'the tool list is folded by default')
-  assert.equal(html.includes('mcp__kb__gone'), false, 'the tool list is folded by default')
+  // The tool list has its own trigger (the row caret): opening injection must not
+  // also unfold 8 tools.
+  assert.equal(html.includes('mcp__kb__search'), false, 'the tool list stays closed')
+  assert.equal(html.includes('mcp__kb__gone'), false, 'the tool list stays closed')
   hookSeeds = new Map()
 })
 
 test('a full-injection member renders the switch without the purpose description', () => {
   boardSeed = mcpBoard({ disclosure: 'full' })
-  hookSeeds = new Map([[20, 'kb']])
+  hookSeeds = new Map([[6, { 'mcp-inject:kb': true }]])
   const html = renderPanel()
   assert.ok(html.includes('Tool injection: Full injection'), html)
   // Nothing reads the description under full injection (only the progressive
@@ -221,7 +220,6 @@ test('an opened tool row keeps its description folded until the name is clicked'
   hookSeeds = new Map([
     [6, { 'mcp-tools:kb': true }],
     [19, KB_CATALOG],
-    [20, 'kb'],
   ])
   const folded = renderPanel()
   assert.ok(folded.includes('mcp__kb__search'), folded)
@@ -234,7 +232,6 @@ test('an opened tool row keeps its description folded until the name is clicked'
   hookSeeds = new Map([
     [6, { 'mcp-tools:kb': true, 'mcp-tool-summary:kb:mcp__kb__search': true }],
     [19, KB_CATALOG],
-    [20, 'kb'],
   ])
   const opened = renderPanel()
   assert.ok(opened.includes('Search the knowledge base for a phrase.'), opened)
@@ -246,7 +243,6 @@ test('a tool without its own scope shows the MCP server scope as inherited', () 
   hookSeeds = new Map([
     [6, { 'mcp-tools:kb': true }],
     [19, KB_CATALOG],
-    [20, 'kb'],
   ])
   const html = renderPanel()
   // `mcp__kb__gone` has no explicit modes/workspaces, so both chips follow the
@@ -265,7 +261,6 @@ test('a tool of an unrestricted member carries no inherited tag', () => {
   hookSeeds = new Map([
     [6, { 'mcp-tools:kb': true }],
     [19, KB_CATALOG],
-    [20, 'kb'],
   ])
   const html = renderPanel()
   assert.equal((html.match(/\(from server\)/g) || []).length, 0, html)
@@ -274,7 +269,7 @@ test('a tool of an unrestricted member carries no inherited tag', () => {
 
 test('the MCP row warns when the MCP gate is off', () => {
   boardSeed = mcpBoard({ mcpGate: false })
-  hookSeeds = new Map([[20, 'kb']])
+  hookSeeds = new Map([[6, { 'mcp-inject:kb': true }]])
   const html = renderPanel()
   hookSeeds = new Map()
   assert.ok(html.includes('MCP gate is off, progressive injection has no effect'), html)
@@ -310,7 +305,7 @@ test('the MCP card explains an unavailable discover entry', () => {
     index: 19,
     value: { kb: { status: 'ready', error: '', tools: [], discover: { ok: false, reason: 'name-conflict' } } },
   }
-  hookSeeds = new Map([[20, 'kb']])
+  hookSeeds = new Map([[6, { 'mcp-inject:kb': true }]])
   const html = renderPanel()
   assert.ok(html.includes('Discover entry unavailable: name conflict'), html)
   // The member is already progressive: switching back to full must stay possible.
@@ -325,7 +320,7 @@ test('a full-injection member whose discover entry cannot register cannot be swi
     index: 19,
     value: { kb: { status: 'ready', error: '', tools: [], discover: { ok: false, reason: 'invalid-name' } } },
   }
-  hookSeeds = new Map([[20, 'kb']])
+  hookSeeds = new Map([[6, { 'mcp-inject:kb': true }]])
   renderPanel()
   const toggle = injectionSwitch()
   assert.ok(toggle, 'the injection switch renders')
