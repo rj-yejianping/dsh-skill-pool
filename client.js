@@ -1476,13 +1476,6 @@ window.__ModuleLoader__.load({
       return MOUNT_STATES.includes(state) ? state : 'unmounted'
     }
 
-    function mountDotStyle(state) {
-      if (state === 'mounting') return { ...S.dotMounting, animation: 'dsh-rp-pulse 1.2s ease-in-out infinite' }
-      if (state === 'failed') return S.dotFailed
-      if (state === 'unmounted') return S.dot
-      return S.dotReady
-    }
-
     /**
      * One-line scope summary: the first few labels plus a `+n` overflow marker.
      *
@@ -1507,37 +1500,6 @@ window.__ModuleLoader__.load({
       if (kind === 'zip') return TEXT.sourceKindZip
       if (kind === 'files') return TEXT.sourceKindFiles
       return TEXT.sourceKindUnknown
-    }
-
-    function mountLabel(state) {
-      if (state === 'mounting') return TEXT.mountMounting
-      if (state === 'failed') return TEXT.mountFailed
-      if (state === 'unmounted') return TEXT.mountUnmounted
-      return TEXT.mountReady
-    }
-
-    /** The mount state of one server, defaulting to "not mounted". */
-    function mountStateOf(mounts, server) {
-      const row = asObject(mounts)[server]
-      const state = asString(asObject(row).state)
-      return MOUNT_STATES.includes(state) ? state : 'unmounted'
-    }
-
-    function mountDotStyle(state) {
-      if (state === 'mounting') return { ...S.dotMounting, animation: 'dsh-rp-pulse 1.2s ease-in-out infinite' }
-      if (state === 'failed') return S.dotFailed
-      if (state === 'unmounted') return S.dot
-      return S.dotReady
-    }
-
-    /**
-     * One-line scope summary: the first few labels plus a `+n` overflow marker.
-     *
-     * The row has to stay one line, so the full list is deliberately not printed
-     * there; the detail panel is one click away and shows the real selection.
-     */
-    function compactList(values, allLabel, labeler, limit) {
-      return summarizeList(values, allLabel, labeler, typeof limit === 'number' ? limit : 1)
     }
 
     function statusLabel(status) {
@@ -2175,10 +2137,6 @@ window.__ModuleLoader__.load({
         borderBottom: '1px solid var(--rp-line)',
       },
       mountMain: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', minWidth: 0 },
-      dot: { width: '7px', height: '7px', borderRadius: '999px', flex: '0 0 auto', background: 'var(--dsw-alias-label-secondary)' },
-      dotMounting: { background: 'var(--rp-accent)' },
-      dotReady: { background: 'var(--dsw-alias-state-success-primary)' },
-      dotFailed: { background: 'var(--dsw-alias-state-error-primary)' },
       overlay: {
         position: 'fixed',
         inset: 0,
@@ -2565,8 +2523,7 @@ window.__ModuleLoader__.load({
       // A text field still needs a visible focus state.
       '.dsh-rp-root input:not([type="file"]):focus-visible,.dsh-rp-root select:focus-visible,' +
       '.dsh-rp-root textarea:focus-visible' +
-      '{outline:2px solid var(--rp-accent);outline-offset:1px}' +
-      '@keyframes dsh-rp-pulse{0%,100%{opacity:.35}50%{opacity:1}}'
+      '{outline:2px solid var(--rp-accent);outline-offset:1px}'
 
     const SX = {
       previewBox: {
@@ -5153,15 +5110,6 @@ window.__ModuleLoader__.load({
                   },
                   '▸',
                 ),
-                // No dot for `unmounted`: a hollow marker next to a row that
-                // already reads 未挂载 is noise, and the badge says it better.
-                mountState === 'unmounted'
-                  ? null
-                  : h('span', {
-                      style: mountDotStyle(mountState),
-                      title: mountLabel(mountState),
-                      'aria-label': mountLabel(mountState),
-                    }),
                 // The name toggles the same section as the caret: a reader who
                 // clicks the server name is asking "what is in here", not marking
                 // text.
@@ -6878,7 +6826,6 @@ window.__ModuleLoader__.load({
                   h(
                     'div',
                     { key: serverName, style: SX.mountLine },
-                    h('span', { style: { ...S.dot, ...mountDotStyle(value.state) } }),
                     h('span', { style: S.mono }, serverName),
                     h('span', { style: S.fieldHint }, mountLabel(value.state)),
                     value.state === 'failed' && value.error
