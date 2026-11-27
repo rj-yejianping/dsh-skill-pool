@@ -5325,7 +5325,12 @@ window.__ModuleLoader__.load({
         const entry = state.skills[name] || blankEntry()
         const info = skillMeta.get(name)
         const key = `${kind}:${name}`
-        const open = expanded[key] === true
+        // Same rule as an MCP row: each chip opens only its own dimension, so
+        // changing a mode never unfolds the workspace picker as well.
+        const modesKey = `skill-modes:${name}`
+        const workspacesKey = `skill-workspaces:${name}`
+        const modesOpen = expanded[modesKey] === true
+        const workspacesOpen = expanded[workspacesKey] === true
         const confirming = confirmItem === key
         const removeBusy = isBusy('remove:' + key)
         const modeLabels = new Map(inventory.modes.map((mode) => [mode.id, mode.name]))
@@ -5374,15 +5379,17 @@ window.__ModuleLoader__.load({
                 {
                   role: 'button',
                   tabIndex: 0,
+                  'aria-expanded': modesOpen ? 'true' : 'false',
                   style: {
                     ...S.condChip,
                     cursor: 'pointer',
                     ...(effectiveModes.length > 0 ? SX.condChipOn : null),
+                    ...(modesOpen ? SX.condChipOpen : null),
                   },
                   title: TEXT.editConditions,
-                  onClick: () => toggleExpanded(key),
+                  onClick: () => toggleExpanded(modesKey),
                 },
-                `${TEXT.rowModes}: ${modeText}${inheritsModes ? TEXT.groupInheritTag : ''}`,
+                `${TEXT.rowModes}: ${modeText}${inheritsModes ? TEXT.groupInheritTag : ''}${modesOpen ? ' ▴' : ' ▾'}`,
               ),
               groupOff ? h('span', { style: S.badgeWarn }, TEXT.groupDisabledTag) : null,
               h(
@@ -5390,15 +5397,17 @@ window.__ModuleLoader__.load({
                 {
                   role: 'button',
                   tabIndex: 0,
+                  'aria-expanded': workspacesOpen ? 'true' : 'false',
                   style: {
                     ...S.condChip,
                     cursor: 'pointer',
                     ...(effectiveWorkspaces.length > 0 ? SX.condChipOn : null),
+                    ...(workspacesOpen ? SX.condChipOpen : null),
                   },
                   title: TEXT.editConditions,
-                  onClick: () => toggleExpanded(key),
+                  onClick: () => toggleExpanded(workspacesKey),
                 },
-                `${TEXT.rowWorkspaces}: ${workspaceText}${inheritsWorkspaces ? TEXT.groupInheritTag : ''}`,
+                `${TEXT.rowWorkspaces}: ${workspaceText}${inheritsWorkspaces ? TEXT.groupInheritTag : ''}${workspacesOpen ? ' ▴' : ' ▾'}`,
               ),
               h(Toggle, {
                 checked: entry.enabled === true,
@@ -5440,7 +5449,8 @@ window.__ModuleLoader__.load({
                 ),
               )
             : null,
-          open ? renderCondEditor(kind, name, entry) : null,
+          modesOpen ? renderCondEditor(kind, name, entry, 'modes') : null,
+          workspacesOpen ? renderCondEditor(kind, name, entry, 'workspaces') : null,
           rowErrors[key] ? h('div', { style: SX.rowError, role: 'alert' }, rowErrors[key]) : null,
         )
       }
@@ -5455,7 +5465,10 @@ window.__ModuleLoader__.load({
 
       function renderGroupHead(key, name, count) {
         const group = state.groups[key] || null
-        const open = expanded['group:' + key] === true
+        const modesKey = 'group-modes:' + key
+        const workspacesKey = 'group-workspaces:' + key
+        const modesOpen = expanded[modesKey] === true
+        const workspacesOpen = expanded[workspacesKey] === true
         const folded = groupOpen[key] !== true
         return h(
           'div',
@@ -5481,35 +5494,40 @@ window.__ModuleLoader__.load({
             ? h('span', { style: S.badgeWarn }, TEXT.groupDisabledTag)
             : null,
           h('span', { style: S.countBadge }, `${count} ${TEXT.countUnit}`),
+          // Same rule as an MCP row: each chip opens only its own dimension.
           h(
             'span',
             {
               role: 'button',
               tabIndex: 0,
+              'aria-expanded': modesOpen ? 'true' : 'false',
               style: {
                 ...S.condChip,
                 cursor: 'pointer',
-                ...(groupScopeText(group, 'modes').length > 0 && group && asStringArray(group.modes).length > 0 ? SX.condChipOn : null),
+                ...(group && asStringArray(group.modes).length > 0 ? SX.condChipOn : null),
+                ...(modesOpen ? SX.condChipOpen : null),
               },
               title: TEXT.editConditions,
-              onClick: () => toggleExpanded('group:' + key),
+              onClick: () => toggleExpanded(modesKey),
             },
-            `${TEXT.rowModes}: ${groupScopeText(group, 'modes')}`,
+            `${TEXT.rowModes}: ${groupScopeText(group, 'modes')}${modesOpen ? ' ▴' : ' ▾'}`,
           ),
           h(
             'span',
             {
               role: 'button',
               tabIndex: 0,
+              'aria-expanded': workspacesOpen ? 'true' : 'false',
               style: {
                 ...S.condChip,
                 cursor: 'pointer',
                 ...(group && asStringArray(group.workspaces).length > 0 ? SX.condChipOn : null),
+                ...(workspacesOpen ? SX.condChipOpen : null),
               },
               title: TEXT.editConditions,
-              onClick: () => toggleExpanded('group:' + key),
+              onClick: () => toggleExpanded(workspacesKey),
             },
-            `${TEXT.rowWorkspaces}: ${groupScopeText(group, 'workspaces')}`,
+            `${TEXT.rowWorkspaces}: ${groupScopeText(group, 'workspaces')}${workspacesOpen ? ' ▴' : ' ▾'}`,
           ),
           h(Toggle, {
             checked: group === null || group.enabled !== false,
@@ -5520,16 +5538,15 @@ window.__ModuleLoader__.load({
         )
       }
 
-      function renderGroupEditor(key, group) {
+      /** One dimension of a group's scope; the group header decides which one. */
+      function renderGroupEditor(key, group, dimension) {
         const modeItems = inventory.modes.map((mode) => ({ value: mode.id, label: mode.name, hint: mode.id }))
         const workspaceItems = inventory.workspaces.map((row) => ({
           value: row.path,
           label: row.name || baseName(row.path),
           hint: row.path,
         }))
-        return h(
-          'div',
-          { style: { ...S.condPanel, marginBottom: '6px' } },
+        const modesField = () =>
           h(
             Field,
             { label: TEXT.rowModes, hint: TEXT.groupHint },
@@ -5543,7 +5560,9 @@ window.__ModuleLoader__.load({
               selectAllLabel: TEXT.selectAll,
               clearAllLabel: TEXT.clearAll,
             }),
-          ),
+          )
+
+        const workspacesField = () =>
           h(
             Field,
             { label: TEXT.rowWorkspaces, hint: TEXT.groupHint },
@@ -5565,18 +5584,25 @@ window.__ModuleLoader__.load({
                   workspaces: uniqueStrings([...(group ? asStringArray(group.workspaces) : []), path]),
                 }),
             }),
-          ),
-        )
+          )
+
+        if (dimension === 'modes') return h('div', { style: { ...SX.condPanelSingle, marginBottom: '6px' } }, modesField())
+        if (dimension === 'workspaces') {
+          return h('div', { style: { ...SX.condPanelSingle, marginBottom: '6px' } }, workspacesField())
+        }
+        return h('div', { style: { ...S.condPanel, marginBottom: '6px' } }, modesField(), workspacesField())
       }
 
       function renderSkillSection(row) {
-        const editorOpen = expanded['group:' + row.key] === true
+        const modesOpen = expanded['group-modes:' + row.key] === true
+        const workspacesOpen = expanded['group-workspaces:' + row.key] === true
         const folded = groupOpen[row.key] !== true
         return h(
           'div',
           { key: row.key, style: SX.groupBox },
           renderGroupHead(row.key, row.name, row.names.length),
-          editorOpen ? renderGroupEditor(row.key, row.group) : null,
+          modesOpen ? renderGroupEditor(row.key, row.group, 'modes') : null,
+          workspacesOpen ? renderGroupEditor(row.key, row.group, 'workspaces') : null,
           folded
             ? null
             : row.names.map((name, index) =>

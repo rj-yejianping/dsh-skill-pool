@@ -326,14 +326,17 @@ const memberChips = findAll(
   tree,
   (node) => node.props && node.props.role === 'button' && node.props.title === 'Conditions',
 )
-const modesChip = memberChips.find((node) => textOf(node).includes('(inherited)'))
-assert.ok(modesChip, 'member conditions chip exists')
-click(modesChip, 'member conditions chip')
+const modesChip = memberChips.find(
+  (node) => textOf(node).trim().startsWith('Modes:') && textOf(node).includes('(inherited)'),
+)
+assert.ok(modesChip, 'member modes chip exists')
+click(modesChip, 'member modes chip')
 await sleep(20)
 
+// The chip opens its own dimension only: one inherit control, not two.
 assert.ok(textOf(tree).includes('inherit'), 'inherit control rendered')
-const custom = byText(tree, 'custom')
-assert.equal(custom.length >= 2, true, 'two inherit toggles rendered (modes + workspaces)')
+let custom = byText(tree, 'custom')
+assert.equal(custom.length, 1, 'only the modes dimension opened')
 click(custom[0], 'modes custom')
 
 await sleep(500) // 320ms debounce + flush
