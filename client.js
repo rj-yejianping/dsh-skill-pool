@@ -5153,7 +5153,15 @@ window.__ModuleLoader__.load({
                   },
                   '▸',
                 ),
-                h('span', { style: mountDotStyle(mountState), title: mountLabel(mountState), 'aria-label': mountLabel(mountState) }),
+                // No dot for `unmounted`: a hollow marker next to a row that
+                // already reads 未挂载 is noise, and the badge says it better.
+                mountState === 'unmounted'
+                  ? null
+                  : h('span', {
+                      style: mountDotStyle(mountState),
+                      title: mountLabel(mountState),
+                      'aria-label': mountLabel(mountState),
+                    }),
                 // The name toggles the same section as the caret: a reader who
                 // clicks the server name is asking "what is in here", not marking
                 // text.

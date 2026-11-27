@@ -265,7 +265,8 @@ export function publicState(state) {
  * @param {object} options.meta - static metadata returned to the panel.
  * @param {() => Promise<void>} [options.onChanged] - called after a committed mutation.
  * @param {{ debug?: Function, warn?: Function, info?: Function }} [options.logger] - logger.
- * @param {{ timeoutMs?: number, intervalMs?: number }} [options.mountProbe] - MCP readiness window.
+ * @param {{ timeoutMs?: number, intervalMs?: number, settleMs?: number }} [options.mountProbe] -
+ *   MCP readiness window, plus how long a replaced row's tools may take to vanish.
  * @param {object} [options.mounts] - shared mount tracker (boot re-mounts land here too).
  * @param {number} [options.describeTimeoutMs] - override the description-generation deadline (tests).
  * @param {(server: string) => ({ok: true}|{ok: false, reason: string}|null)|undefined} [options.discoverStatus] -
@@ -290,6 +291,9 @@ export function registerWebApi({
   // Loader row exists: an unreachable server creates the row and never connects.
   const probeTimeoutMs = Number.isFinite(mountProbe?.timeoutMs) ? mountProbe.timeoutMs : DEFAULT_PROBE_TIMEOUT_MS
   const probeIntervalMs = Number.isFinite(mountProbe?.intervalMs) ? mountProbe.intervalMs : DEFAULT_PROBE_INTERVAL_MS
+  // A re-mount waits for the replaced row's tools to disappear before probing;
+  // tests shrink that window the same way they shrink the deadline.
+  const probeSettleMs = Number.isFinite(mountProbe?.settleMs) ? mountProbe.settleMs : undefined
   // The panel button gets a bounded deadline; tests shrink it to prove the abort.
   const describeTimeout = Number.isFinite(describeTimeoutMs) && describeTimeoutMs > 0 ? describeTimeoutMs : DESCRIBE_TIMEOUT_MS
 
@@ -922,6 +926,7 @@ export function registerWebApi({
         mounts,
         timeoutMs: probeTimeoutMs,
         intervalMs: probeIntervalMs,
+        settleMs: probeSettleMs,
         logger,
         origin: 'import',
       })
@@ -1069,6 +1074,7 @@ export function registerWebApi({
         mounts,
         timeoutMs: probeTimeoutMs,
         intervalMs: probeIntervalMs,
+        settleMs: probeSettleMs,
         logger,
         origin: 'edit',
       })

@@ -68,12 +68,15 @@ function fixtureSchemas() {
  * `registerWebApi` returns its internal `routes` array so a Node test can call
  * one handler directly, without a web server or a connection service.
  */
-async function apiHarness({ toolsUnavailable = false, discoverStatus, discoverPreflight } = {}) {
+async function apiHarness({ toolsUnavailable = false, discoverStatus, discoverPreflight, extraServices } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'skill-pool-web-api-mcp-'))
   const file = join(dir, 'state.json')
   const store = new StateStore({ file })
   await store.write(fixtureState())
-  const services = toolsUnavailable ? {} : { tools: { schemas: () => fixtureSchemas() } }
+  const services = {
+    ...(toolsUnavailable ? {} : { tools: { schemas: () => fixtureSchemas() } }),
+    ...(extraServices || {}),
+  }
   const ctx = {
     get: (name) => services[name],
     inject: (_names, callback) =>
@@ -88,6 +91,7 @@ async function apiHarness({ toolsUnavailable = false, discoverStatus, discoverPr
     logger: {},
     discoverStatus,
     discoverPreflight,
+    mountProbe: { timeoutMs: 80, intervalMs: 10, settleMs: 20 },
   })
   assert.ok(Array.isArray(registry.routes), 'registerWebApi returns its routes array')
 
@@ -186,6 +190,52 @@ test('POST /mcp/update renames a member, keeps its secrets and migrates tool key
     // Scope, description and disclosure are not touched by an identity edit.
     assert.equal(persisted.mcp.alpha2.description, '知识库')
     assert.equal(persisted.mcp.alpha2.installedAt, '2026-11-01T00:00:00.000Z')
+  } finally {
+    await api.dispose()
+  }
+})
+
+test('POST /mcp/update reconnects: it drops the old Loader row before creating the new one', async () => {
+  const ops = []
+  const rows = new Map([['rp-alpha', { id: 'rp-alpha', name: '@deepseek-ai/dsh-mcp-client', config: { url: 'http://secret' } }]])
+  const loader = {
+    create: async (entry) => {
+      ops.push({ op: 'create', id: entry.id, name: entry.name, config: entry.config })
+      rows.set(entry.id, entry)
+    },
+    update: async (id, entry) => {
+      ops.push({ op: 'update', id, name: entry.name, config: entry.config })
+      rows.set(id, { id, ...entry })
+    },
+    remove: async (id) => {
+      ops.push({ op: 'remove', id })
+      rows.delete(id)
+    },
+    resolve: (id) => {
+      if (!rows.has(id)) throw new Error('not found')
+      return rows.get(id)
+    },
+  }
+  const api = await apiHarness({ extraServices: { loader } })
+  try {
+    const updated = await api.call('POST', '/mcp/update', {
+      server: 'alpha',
+      definition: { transport: 'streamable-http', url: 'http://moved', headers: { Authorization: '__KEEP__' } },
+    })
+    assert.equal(updated.ok, true)
+    // The mount runs in the background: give it a tick.
+    await new Promise((resolve) => setTimeout(resolve, 120))
+
+    // Reusing the row would leave its old connection alive and its old tools
+    // registered — the panel would then call the new definition "ready" without
+    // it ever having connected. Delete + re-import works, so the route does the
+    // same thing by itself.
+    assert.deepEqual(ops.map((entry) => entry.op).slice(0, 2), ['remove', 'create'])
+    const created = ops.find((entry) => entry.op === 'create')
+    assert.equal(created.id, 'rp-alpha')
+    assert.equal(created.name, '@deepseek-ai/dsh-mcp-client')
+    assert.equal(created.config.url, 'http://moved')
+    assert.equal(created.config.headers.Authorization, 'Bearer alpha-secret-token')
   } finally {
     await api.dispose()
   }

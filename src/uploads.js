@@ -149,7 +149,11 @@ export async function upsertMcpServer(ctx, serverName, definition) {
     existing = undefined
   }
   if (existing !== undefined) {
-    await loader.update(entryId, { config })
+    // The loader matches a nested row by its full identity: handing it only a
+    // config leaves the row without its plugin name, so the connection is never
+    // rebuilt. `mount()` removes the row before this call anyway; this branch is
+    // kept for direct callers and must stay in the same shape as `create`.
+    await loader.update(entryId, { id: entryId, name: MCP_CLIENT_PLUGIN, config })
     return { serverName, entryId, created: false }
   }
   await loader.create({ id: entryId, name: MCP_CLIENT_PLUGIN, config })
