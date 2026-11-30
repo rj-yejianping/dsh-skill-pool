@@ -47,6 +47,35 @@
 16. **批量更新的隔离**：缺失的子目录只让那一个来源失败（错误含子目录名），同组其余照常安装；
     整组都没变化时不下载。`lastCheck` 逐来源记录 `up-to-date` 或 `error`。
 
+## v6 增量（2026-11-30，插件 0.7.0；覆盖下文冲突处）
+
+> 文档版本仍是 **4**（`STATE_VERSION = 4`）：以下字段是 `settings` 上的**可选新增**，旧文档读取时
+> 补默认值，不需要迁移。本节只增补，不改写既有条目；与下文冲突处以本节为准。
+
+1. **自动更新字段**（`settings`）：
+
+   - `autoUpdateMode`：`"off"`（默认）| `"check"` | `"update"`。`check` 只记录来源的远端提交；
+     `update` 还会按 `/source/update-all` 的批量链路重新安装有新提交的来源。
+   - `autoUpdateSchedule`：`"daily"`（默认）| `"interval"`。
+   - `autoUpdateTime`：本地时间 `HH:MM`（24 小时制），默认 `"03:00"`，只在 `daily` 生效。
+   - `autoUpdateIntervalHours`：1–168 的整数小时，默认 `6`，只在 `interval` 生效。
+   - `autoUpdateLastRun`：一次真实运行的结果，只由 Host 写入，面板 patch 不能覆盖：
+     `{at: ISO 时间, mode: "check"|"update", status: "ok"|"partial"|"error", checked, updated, errors, error}`。
+   - 读取时这些字段**可选**（兼容旧文档）；一旦出现，非法值（未知模式/频率、非 `HH:MM`、越界或非数字
+     的间隔、非法 run 记录）按 `resource-pool/state-invalid-document` 拒绝，不静默改写。`POST /settings`
+     对非法值返回 400，间隔在合法数字范围内按整数小时取整。
+   - 调度语义：单个 Host 计时器；到期依次执行 check（全部 Git 来源）→（`update` 模式）批量更新
+     `update-available` 的来源 → 写入 `autoUpdateLastRun`。错过的时间槽只规划未来第一个，不补跑；
+     运行失败只记录并继续计划。`settings.enabled === false` 或插件级 `enabled=false` 时不运行。
+   - 单飞：定时运行与 `POST /auto-update/run` 共用同一个 in-flight promise，不会并行克隆。
+
+2. **响应投影**：`GET /` 与所有写响应附带 `autoUpdate: {nextRunAt: ISO|null}`（Host 按当前
+   settings 与 `autoUpdateLastRun.at` 计算）；`nextRunAt` 为 `null` 表示没有启用中的计划。
+
+3. **实现位置**：`src/auto-update.js` 只提供 `nextRunAt`（纯函数）与 `createAutoUpdater`
+   （注入时钟/计时器）；`index.js` 在插件生命周期内启动/停止它，`registerWebApi` 返回
+   `autoUpdate.run`。因此「手动立即运行」和「定时运行」走同一条 check/update 核心。
+
 ## v5 增量（2026-11-20，插件 0.5.0；覆盖下文冲突处）
 
 > 文档版本仍是 **4**（`STATE_VERSION = 4`）：以下字段是 v4 MCP 成员上的**可选新增**，旧文档读取时
@@ -145,7 +174,14 @@
   "settings": {
     "enabled": true,          // 总开关；false 时完全不干预任何会话
     "mcpGate": true,          // MCP 命名空间门控
-    "gateDefaultSkills": false // 是否连系统自带技能一起严格隐藏（默认关）
+    "gateDefaultSkills": false, // 是否连系统自带技能一起严格隐藏（默认关）
+    // 0.7.0 起可选；缺失时读取补默认值（见 v6 增量）
+    "autoUpdateMode": "off",          // "off" | "check" | "update"
+    "autoUpdateSchedule": "daily",    // "daily" | "interval"
+    "autoUpdateTime": "03:00",        // 本地时间 HH:MM
+    "autoUpdateIntervalHours": 6,     // 1–168
+    "autoUpdateLastRun": { "at": "…", "mode": "update", "status": "ok",
+                           "checked": 9, "updated": 2, "errors": 0, "error": "" }
   },
   "skills": {
     "<name>": {
@@ -326,10 +362,10 @@ Fail-closed 增量：
 
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
-| GET | `` | — | `{ok, meta, state, inventory, mounts}` |
+| GET | `` | — | `{ok, meta, state, inventory, mounts, autoUpdate:{nextRunAt}}` |
 | POST | `/item` | `{kind:'skill'\|'mcp', name, enabled?, modes?, workspaces?, modesFrom?, workspacesFrom?}` | `{ok, state, warning?}` |
 | POST | `/item/remove` | `{kind, name}` | `{ok, state, removed}` |
-| POST | `/settings` | `{patch}` | `{ok, state}` |
+| POST | `/settings` | `{patch}`（含 autoUpdateMode / autoUpdateSchedule / autoUpdateTime / autoUpdateIntervalHours） | `{ok, state, autoUpdate:{nextRunAt}}`；非法调度值 400 `resource-pool/bad-settings` |
 | GET | `/resolve?mode=&cwd=` | — | `{ok, pool}` |
 | POST | `/skill/upload` | `{name?, description?, files:[{path, contentBase64}], scope?:{modes,workspaces}, overwrite?}` | `{ok, state, installed: string[], failures:[{name,error}]}` |
 | POST | `/skill/zip` | `{label?, archiveBase64, scope?, overwrite?}` | 同上 |
@@ -337,6 +373,7 @@ Fail-closed 增量：
 | POST | `/source/check` | `{ids?: string[]}` | `{ok, state, results:[{id,label,status,current,remote,error?}]}` |
 | POST | `/source/update` | `{id}` | `{ok, state, source, installed, failures}` |
 | POST | `/source/update-all` | `{ids?: string[], force?}` | `{ok, state, results:[{id,changed,installed,failures,via,sha,error?}]}` |
+| POST | `/auto-update/run` | `{mode:'check'\|'update'}` | `{ok, autoUpdate:{at,mode,status,checked,updated,errors,error,nextRunAt}, results, state}`；非法 mode 400 `resource-pool/bad-mode` |
 | POST | `/source/delete` | `{id}` | `{ok, state, removed:[], skipped:[]}` |
 | POST | `/mcp/import` | `{payload, scope?}` | `{ok, state, servers, mounts}`（立即返回，后台挂载） |
 | POST | `/mcp/remove` | `{server}` | `{ok, state}`（含 Loader 行与挂载记录的清理） |
@@ -483,4 +520,4 @@ export async function removeSkillDir({ root, name })                  // boolean
 
 - `gateDefaultSkills = true` 的严格模式（隐藏系统自带技能）——保留设置位，默认关，UI 标注"暂未启用"。
 - MCP 细到单工具的门控（仍以 Server 为单位）。
-- Git 自动轮询检查（只做手动「检查更新」）。
+- Git 的文件系统 watcher / 实时同步（0.7.0 起提供的是**按计划的批处理**检查与自动拉取）。

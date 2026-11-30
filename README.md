@@ -24,7 +24,7 @@ exact Agent modes and workspaces each skill loads in — from the Settings panel
 |---|---|
 | **资源** | 池成员清单（技能 / MCP）。技能**按仓库分组、默认折叠**（点组名或 ▸ 展开），组头一次设整组的模式/工作区，成员默认继承、可单独覆盖；每行还能改启用状态、删除。MCP 成员是**一行式**的：状态点 + 名称 + 工具数 + 作用域 chip + 注入方式 chip + 启用开关 + `⋯` 菜单（编辑 / 重新发现工具 / 连接 / 删除），点名称才展开详情（作用域、注入、用途描述、逐接口），同一时间只展开一台。顶部可按当前预览条件查看"此处可用 N 项"；底部只读列出系统自带技能 |
 | **来源** | 导入来源（Git / ZIP / 文件），**按仓库分组、默认折叠**，组内按每次导入列出。组头直接带「检查 / 更新」对该仓库**全部导入**依次执行，并显示汇总状态；展开后每次导入仍可单独检查更新、更新、删除。ZIP/文件来源只读展示 |
-| **设置** | 总开关、MCP 门控、状态文件路径、版本 |
+| **设置** | 总开关、MCP 门控、**自动更新来源**（只检查 / 自动拉取、每天固定时间或每 N 小时、上次结果、立即运行）、状态文件路径、版本 |
 
 导入入口是页面右上角的**导入资源**：文件、ZIP、GitHub/GitLab、MCP JSON。
 **导入只负责导入**：新资源默认对所有模式/工作区生效，导入对话框不问条件；条件在资源行上单独设置，两件事分开。
@@ -72,6 +72,21 @@ exact Agent modes and workspaces each skill loads in — from the Settings panel
    不再摘改原生 `skill` 工具。
 2. **MCP 隐藏**：池外 Server 的 `mcp__<server>__*` 工具被 `restrict` 掉。
 3. **提示段**：注入「技能池已激活」，说明模式、工作区与可用资源，并要求不要调用未列出的。
+
+## 自动更新来源（0.7.0）
+
+「设置 → 技能池 → 自动更新来源」让 Git 来源按计划自己保持最新，不需要打开面板：
+
+- **模式**：`关闭` / `只检查` / `自动拉取`。只检查只把远端提交记为 `lastCheck`，来源行会显示
+  「有更新」；自动拉取会把有新提交的来源按**同仓库一次克隆**的批量链路重新装进池，并重新应用到活动会话。
+- **频率**：`每天`（在指定本地时间运行，默认 `03:00`）或 `每 N 小时`（1–168 小时，默认 6）。
+  「每 N 小时」以上次运行时间为锚点；Host 停机错过的时间槽不会补跑成一串任务，只在未来第一个槽运行。
+- **上次运行**：显示时间、结果（已完成 / 部分失败 / 失败）以及检查/更新/失败数量，写在
+  `settings.autoUpdateLastRun`；**下次运行**由 Host 计算后随面板状态返回。
+- **立即运行**：按当前模式手动跑一次，和定时运行共用同一条代码路径（单飞：运行中再次触发会并入当前这次）。
+- 默认**关闭**，需要在设置里显式开启；插件级 `enabled=false` 或池总开关关闭时不会运行。
+- 时间点是 Host 本机的本地时间；只对 `kind: "git"` 来源生效，ZIP/文件来源没有远端可拉取。
+- 已知边界：它不是文件系统 watcher，也不是实时同步；一次运行失败只记在该次结果里，不会禁用计划。
 
 ## 资源库：独立目录
 
@@ -163,7 +178,13 @@ plugin_manager(action: "install_bundle", target: "/path/to/dsh-skill-pool-0.5.4.
 ```jsonc
 {
   "version": 4,
-  "settings": { "enabled": true, "mcpGate": true, "gateDefaultSkills": false },
+  "settings": { "enabled": true, "mcpGate": true, "gateDefaultSkills": false,
+                "autoUpdateMode": "off",          // "off" | "check" | "update"
+                "autoUpdateSchedule": "daily",    // "daily" | "interval"
+                "autoUpdateTime": "03:00",        // 本地时间，daily 使用
+                "autoUpdateIntervalHours": 6,     // 1–168，interval 使用
+                "autoUpdateLastRun": { "at": "…", "mode": "update", "status": "ok",
+                                       "checked": 9, "updated": 2, "errors": 0, "error": "" } },
   "groups": {
     "repo:larksuite/cli": { "key": "repo:larksuite/cli", "kind": "repo", "enabled": true, "modes": ["standard"], "workspaces": [] }
   },
@@ -368,6 +389,20 @@ Loader 行本身只存在于运行时，重启即消失；插件激活后会按 
 - 测试：`test/mount.test.mjs` 覆盖"先删后建 + 等旧工具消失"，`test/web-api-mcp.test.mjs` 覆盖
   `/mcp/update` 的 remove→create 顺序与新 URL 落进新建行。
 
+### 0.7.0 定时检查 / 自动拉取
+
+- 新增 `src/auto-update.js`：Host 侧单计时器调度（`daily` 本地时间 / `interval` 每 N 小时），
+  到期调用面板同一条 `check` → `update-all` 核心，不依赖面板打开。错过的时间槽只规划未来第一个，
+  不补跑；运行失败只记录、不停止计划。
+- 设置新增 `autoUpdateMode` / `autoUpdateSchedule` / `autoUpdateTime` /
+  `autoUpdateIntervalHours` / `autoUpdateLastRun`。旧 `state.json` **零迁移**：新字段在读取时可选，
+  规范化时补默认值，不会因升级触发 fail-closed。
+- 新路由 `POST /auto-update/run {mode:"check"|"update"}`；`GET /` 与所有写响应附带
+  `autoUpdate.nextRunAt`。`registerWebApi` 另外返回 `autoUpdate.run`，供 Host 调度器直接调用，
+  保证「手动」与「定时」不会走出两条实现。
+- 面板：设置页新增自动更新卡片（模式、频率、时间/间隔、上次结果、下次运行、立即运行），中英文案齐全。
+- 单飞：定时与手动同时触发只跑一次。
+
 ### 0.6.5 状态只看徽标，不再画点
 
 MCP 行左侧的状态圆点全部去掉（含「未挂载」那个空心点）：同一行的徽标已经写着
@@ -476,7 +511,7 @@ token or latency savings; its probes verify behaviour only.
 ## MCP 可行性验证（发布门禁）
 
 MCP 工具披露、渐进注入与逐接口开关所依赖的宿主能力**不由普通单测证明**。普通套件
-（`npm test`，251 个可移植测试）不需要安装 DSH；两个宿主探针直接驱动**已安装**的 DSH
+（`npm test`，319 个可移植测试）不需要安装 DSH；两个宿主探针直接驱动**已安装**的 DSH
 （默认 `/opt/dsh/lib/node_modules/@deepseek-ai/dsh`，**硬性要求 `0.2.2-rc.3`**；可用
 `DSH_FEASIBILITY_ROOT` 指向别的安装树）：
 

@@ -29,6 +29,7 @@ import { createMountTracker } from './src/uploads.js'
 import { remountPoolServers } from './src/remount.js'
 import { resolvePool } from './src/rules.js'
 import { configureLibrary } from './src/library.js'
+import { createAutoUpdater } from './src/auto-update.js'
 
 /** Loader plugin name. */
 export const name = 'skill-pool'
@@ -204,7 +205,11 @@ export function apply(ctx, config = {}) {
 
   const mounts = createMountTracker()
 
-  registerWebApi({
+  // Declared before the routes so a settings save can replan the schedule; the
+  // updater itself is created right after them (it needs the route core).
+  let autoUpdater = null
+
+  const webApi = registerWebApi({
     ctx,
     store,
     mounts,
@@ -220,9 +225,30 @@ export function apply(ctx, config = {}) {
     onChanged: async () => {
       const result = await activation.reapplyAll()
       await resyncDisclosure()
+      // A settings save may have changed the automatic-update schedule.
+      autoUpdater?.refresh()
       return result
     },
   })
+
+  // The pool's own traffic uses the same check/update-all core the panel calls,
+  // so a scheduled pull cannot diverge from a manual one. The schedule is off by
+  // default and a disabled pool never runs it.
+  autoUpdater = createAutoUpdater({
+    getSettings: async () => {
+      const state = await getState()
+      if (!masterEnabled || state.settings.enabled === false) {
+        return { ...state.settings, autoUpdateMode: 'off' }
+      }
+      return state.settings
+    },
+    run: (mode) => webApi.autoUpdate.run(mode),
+    logger,
+  })
+  ctx.effect(() => {
+    autoUpdater.start()
+    return () => autoUpdater.stop()
+  }, 'resource-pool.auto-update')
 
   // Storage keeps each MCP member's connection definition precisely so this
   // activation can restore it: a Host restart drops every Loader row, and

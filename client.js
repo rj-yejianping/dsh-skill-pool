@@ -285,6 +285,30 @@ window.__ModuleLoader__.load({
         version: '版本',
         settingsSaved: '设置已保存',
         settingsSaving: '保存中…',
+        autoUpdateTitle: '自动更新来源',
+        autoUpdateHint:
+          '后台按计划检查 Git 来源：只检查会更新来源状态；自动拉取会把有新提交的技能重新装进池中。改动即时生效，关闭技能池总开关时不会运行。',
+        autoUpdateMode: '模式',
+        autoUpdateOff: '关闭',
+        autoUpdateCheck: '只检查',
+        autoUpdateUpdate: '自动拉取',
+        autoUpdateSchedule: '频率',
+        autoUpdateDaily: '每天',
+        autoUpdateIntervalLabel: '每 N 小时',
+        autoUpdateTime: '运行时间',
+        autoUpdateInterval: '间隔（小时）',
+        autoUpdateLastRun: '上次运行',
+        autoUpdateNever: '尚未运行',
+        autoUpdateNextRun: '下次运行',
+        autoUpdateRunNow: '立即运行',
+        autoUpdateRunning: '运行中…',
+        autoUpdateChecked: '检查 {count} 个来源',
+        autoUpdateUpdated: '更新 {count} 个',
+        autoUpdateFailedCount: '失败 {count} 个',
+        autoUpdateResultOk: '已完成',
+        autoUpdateResultPartial: '部分失败',
+        autoUpdateResultError: '失败',
+        autoUpdateNotice: '已运行：{summary}',
         notAvailable: '暂未启用',
         missingFile: '文件缺失',
         missingFileHint: '磁盘上找不到这个技能文件；可以重新导入，或删除该行。',
@@ -551,6 +575,30 @@ window.__ModuleLoader__.load({
         version: 'Version',
         settingsSaved: 'Settings saved',
         settingsSaving: 'Saving…',
+        autoUpdateTitle: 'Automatic source updates',
+        autoUpdateHint:
+          'Checks Git sources in the background on schedule: check-only refreshes the source status, auto-pull reinstalls skills whose remote commit moved. Changes apply immediately; a disabled pool never runs it.',
+        autoUpdateMode: 'Mode',
+        autoUpdateOff: 'Off',
+        autoUpdateCheck: 'Check only',
+        autoUpdateUpdate: 'Auto-pull',
+        autoUpdateSchedule: 'Frequency',
+        autoUpdateDaily: 'Daily',
+        autoUpdateIntervalLabel: 'Every N hours',
+        autoUpdateTime: 'Run time',
+        autoUpdateInterval: 'Interval (hours)',
+        autoUpdateLastRun: 'Last run',
+        autoUpdateNever: 'Never run',
+        autoUpdateNextRun: 'Next run',
+        autoUpdateRunNow: 'Run now',
+        autoUpdateRunning: 'Running…',
+        autoUpdateChecked: 'checked {count} sources',
+        autoUpdateUpdated: 'updated {count}',
+        autoUpdateFailedCount: '{count} failed',
+        autoUpdateResultOk: 'Completed',
+        autoUpdateResultPartial: 'Partially failed',
+        autoUpdateResultError: 'Failed',
+        autoUpdateNotice: 'Ran: {summary}',
         notAvailable: 'not enabled yet',
         missingFile: 'Missing files',
         missingFileHint: 'The skill files are gone from disk; import it again or delete this row.',
@@ -583,6 +631,12 @@ window.__ModuleLoader__.load({
       enabled: true,
       mcpGate: true,
       gateDefaultSkills: false,
+      // Automatic source updates are opt-in; the schedule fields describe the
+      // panel's default choice even while the mode is 'off'.
+      autoUpdateMode: 'off',
+      autoUpdateSchedule: 'daily',
+      autoUpdateTime: '03:00',
+      autoUpdateIntervalHours: 6,
     })
     const EMPTY_INVENTORY = Object.freeze({
       skills: [],
@@ -1033,13 +1087,70 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    const AUTO_UPDATE_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+
+    function countOf(value) {
+      const count = Number(value)
+      return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0
+    }
+
+    function normalizeAutoUpdateRun(raw) {
+      const source = asObject(raw)
+      const mode = asString(source.mode) === 'update' ? 'update' : 'check'
+      const status = asString(source.status)
+      if (asString(source.at).length === 0) return null
+      return {
+        at: asString(source.at),
+        mode,
+        status: status === 'ok' || status === 'partial' || status === 'error' ? status : 'error',
+        checked: countOf(source.checked),
+        updated: countOf(source.updated),
+        errors: countOf(source.errors),
+        error: asString(source.error),
+      }
+    }
+
+    /** The server's next-run projection; null while no schedule is active. */
+    function normalizeAutoUpdateInfo(raw) {
+      const source = asObject(raw)
+      const nextRunAt = asString(source.nextRunAt)
+      return { nextRunAt: nextRunAt.length > 0 ? nextRunAt : '' }
+    }
+
     function normalizeSettings(raw) {
       const source = asObject(raw)
-      return {
+      const mode = asString(source.autoUpdateMode)
+      const schedule = asString(source.autoUpdateSchedule)
+      const time = asString(source.autoUpdateTime)
+      const settings = {
         enabled: source.enabled !== false,
         mcpGate: source.mcpGate !== false,
         gateDefaultSkills: source.gateDefaultSkills === true,
+        autoUpdateMode: mode === 'check' || mode === 'update' ? mode : 'off',
+        autoUpdateSchedule: schedule === 'interval' ? 'interval' : 'daily',
+        autoUpdateTime: AUTO_UPDATE_TIME_RE.test(time) ? time : '03:00',
+        autoUpdateIntervalHours: [1, 2, 3, 6, 12, 24, 48, 72, 168].includes(Number(source.autoUpdateIntervalHours))
+          ? Number(source.autoUpdateIntervalHours)
+          : 6,
       }
+      const lastRun = normalizeAutoUpdateRun(source.autoUpdateLastRun)
+      if (lastRun !== null) settings.autoUpdateLastRun = lastRun
+      return settings
+    }
+
+    /** One-line description of a run outcome for the notice line. */
+    function autoUpdateSummaryText(summary) {
+      const run = asObject(summary)
+      const parts = [tf('autoUpdateChecked', { count: countOf(run.checked) })]
+      if (countOf(run.updated) > 0) parts.push(tf('autoUpdateUpdated', { count: countOf(run.updated) }))
+      if (countOf(run.errors) > 0) parts.push(tf('autoUpdateFailedCount', { count: countOf(run.errors) }))
+      return parts.join(' · ')
+    }
+
+    function autoUpdateStatusText(status) {
+      if (status === 'ok') return TEXT.autoUpdateResultOk
+      if (status === 'partial') return TEXT.autoUpdateResultPartial
+      return TEXT.autoUpdateResultError
     }
 
     function normalizeScope(raw) {
@@ -1411,7 +1522,13 @@ window.__ModuleLoader__.load({
      */
     function applyLoadedBoard(current, loaded, options) {
       if (!current) return loaded
-      const refreshed = { ...current, inventory: loaded.inventory, mounts: loaded.mounts, meta: loaded.meta }
+      const refreshed = {
+        ...current,
+        inventory: loaded.inventory,
+        mounts: loaded.mounts,
+        meta: loaded.meta,
+        autoUpdate: loaded.autoUpdate || current.autoUpdate,
+      }
       if (options.startedRevision !== options.currentRevision) return refreshed
       return { ...loaded, state: mergeRowDrafts(loaded.state, options.drafts) }
     }
@@ -2651,6 +2768,7 @@ window.__ModuleLoader__.load({
       },
 
       confirmRow: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginTop: '6px' },
+      autoStatus: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '10px', minWidth: 0 },
       confirmText: { fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)', lineHeight: 1.5 },
       scopeBox: {
         display: 'grid',
@@ -3430,6 +3548,7 @@ window.__ModuleLoader__.load({
               inventory: normalizeInventory(payload.inventory),
               mounts: normalizeMount(payload.mounts || payload.mount),
               meta: asObject(payload.meta),
+              autoUpdate: normalizeAutoUpdateInfo(payload.autoUpdate),
             }
             const currentRevision = boardRevisionRef.current
             if (startedRevision === currentRevision) {
@@ -3976,11 +4095,15 @@ window.__ModuleLoader__.load({
             const payload = await request(`${API}/settings`, { method: 'POST', body: { patch: nextSettings } })
             if (!mounted.current) return
             const nextState = payload.state ? normalizeState(payload.state) : null
-            if (nextState) {
-              setBoard((current) =>
-                current ? { ...current, state: { ...current.state, settings: nextState.settings } } : current,
-              )
-            }
+            setBoard((current) =>
+              current
+                ? {
+                    ...current,
+                    ...(nextState ? { state: { ...current.state, settings: nextState.settings } } : null),
+                    autoUpdate: normalizeAutoUpdateInfo(payload.autoUpdate),
+                  }
+                : current,
+            )
             flash(TEXT.settingsSaved)
             surfaceWarning(payload)
           } catch (cause) {
@@ -3993,6 +4116,35 @@ window.__ModuleLoader__.load({
           }
         },
         [flash, loadBoard, setBusyKey, surfaceWarning],
+      )
+
+      /** Run one check/pull pass now, reusing the scheduled code path. */
+      const runAutoUpdateNow = useCallback(
+        async () => {
+          const mode = settings.autoUpdateMode === 'update' ? 'update' : 'check'
+          setBusyKey('auto-update', true)
+          try {
+            const payload = await request(`${API}/auto-update/run`, { method: 'POST', body: { mode } })
+            if (!mounted.current) return
+            const nextState = payload.state ? normalizeState(payload.state) : null
+            setBoard((current) =>
+              current
+                ? {
+                    ...current,
+                    ...(nextState ? { state: nextState } : null),
+                    autoUpdate: normalizeAutoUpdateInfo(payload.autoUpdate),
+                  }
+                : current,
+            )
+            flash(tf('autoUpdateNotice', { summary: autoUpdateSummaryText(payload.autoUpdate) }))
+            surfaceWarning(payload)
+          } catch (cause) {
+            if (mounted.current) setError(messageOf(cause))
+          } finally {
+            if (mounted.current) setBusyKey('auto-update', false)
+          }
+        },
+        [flash, setBusyKey, surfaceWarning, settings.autoUpdateMode],
       )
 
       /** Persist the pending scope of one group (debounced by `updateGroup`). */
@@ -5942,6 +6094,20 @@ window.__ModuleLoader__.load({
 
       function renderSettings() {
         const savingSettings = isBusy('settings')
+        const autoRunBusy = isBusy('auto-update')
+        const lastRun = asObject(settings.autoUpdateLastRun)
+        const lastRunAt = asString(lastRun.at)
+        const nextRunAt = asString(asObject(board && board.autoUpdate).nextRunAt)
+        const modeOptions = [
+          ['off', TEXT.autoUpdateOff],
+          ['check', TEXT.autoUpdateCheck],
+          ['update', TEXT.autoUpdateUpdate],
+        ]
+        const scheduleOptions = [
+          ['daily', TEXT.autoUpdateDaily],
+          ['interval', TEXT.autoUpdateIntervalLabel],
+        ]
+        const intervalOptions = [1, 2, 3, 6, 12, 24, 48, 72, 168]
         return h(
           'div',
           { style: S.stack },
@@ -5980,6 +6146,137 @@ window.__ModuleLoader__.load({
               onChange: () => {},
             }),
             h('div', { style: S.cardDesc }, TEXT.settingsHint),
+          ),
+          h(
+            'div',
+            { style: S.card },
+            h(
+              'div',
+              { style: S.cardHead },
+              h(
+                'div',
+                { style: S.cardTitleRow },
+                h('span', { style: S.cardTitle }, TEXT.autoUpdateTitle),
+                autoRunBusy
+                  ? h('span', { style: S.savingDot }, TEXT.autoUpdateRunning)
+                  : lastRunAt.length > 0
+                    ? h(
+                        'span',
+                        { style: statusBadgeStyle(asString(lastRun.status) === 'ok' ? 'up-to-date' : asString(lastRun.status) === 'partial' ? 'update-available' : 'error') },
+                        autoUpdateStatusText(asString(lastRun.status)),
+                      )
+                    : null,
+              ),
+            ),
+            h(
+              'div',
+              { style: S.row },
+              h('span', { style: S.fieldLabel }, TEXT.autoUpdateMode),
+              h(
+                'div',
+                { style: SX.seg, role: 'group', 'aria-label': TEXT.autoUpdateMode },
+                ...modeOptions.map(([key, label]) =>
+                  h(
+                    'button',
+                    {
+                      key,
+                      type: 'button',
+                      'aria-pressed': settings.autoUpdateMode === key ? 'true' : 'false',
+                      style: segmentTabStyle(settings.autoUpdateMode === key),
+                      disabled: savingSettings,
+                      onClick: () => void saveSettings({ autoUpdateMode: key }),
+                    },
+                    label,
+                  ),
+                ),
+              ),
+            ),
+            h(
+              'div',
+              { style: S.row },
+              h('span', { style: S.fieldLabel }, TEXT.autoUpdateSchedule),
+              h(
+                'div',
+                { style: SX.seg, role: 'group', 'aria-label': TEXT.autoUpdateSchedule },
+                ...scheduleOptions.map(([key, label]) =>
+                  h(
+                    'button',
+                    {
+                      key,
+                      type: 'button',
+                      'aria-pressed': settings.autoUpdateSchedule === key ? 'true' : 'false',
+                      style: segmentTabStyle(settings.autoUpdateSchedule === key),
+                      disabled: savingSettings,
+                      onClick: () => void saveSettings({ autoUpdateSchedule: key }),
+                    },
+                    label,
+                  ),
+                ),
+              ),
+            ),
+            settings.autoUpdateSchedule === 'daily'
+              ? h(
+                  'div',
+                  { style: S.row },
+                  h('span', { style: S.fieldLabel }, TEXT.autoUpdateTime),
+                  h('input', {
+                    type: 'time',
+                    value: settings.autoUpdateTime,
+                    disabled: savingSettings,
+                    style: S.input,
+                    onChange: (event) => {
+                      const value = asString(event && event.target && event.target.value)
+                      if (/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) void saveSettings({ autoUpdateTime: value })
+                    },
+                  }),
+                )
+              : h(
+                  'div',
+                  { style: S.row },
+                  h('span', { style: S.fieldLabel }, TEXT.autoUpdateInterval),
+                  h(
+                    'select',
+                    {
+                      value: String(settings.autoUpdateIntervalHours),
+                      disabled: savingSettings,
+                      style: S.select,
+                      onChange: (event) => {
+                        const value = Number(event && event.target && event.target.value)
+                        if (Number.isFinite(value)) void saveSettings({ autoUpdateIntervalHours: value })
+                      },
+                    },
+                    ...intervalOptions.map((hours) =>
+                      h('option', { key: String(hours), value: String(hours) }, `${hours} h`),
+                    ),
+                  ),
+                ),
+            h(
+              'div',
+              { style: SX.autoStatus },
+              h(
+                'span',
+                { style: S.fieldHint },
+                lastRunAt.length === 0
+                  ? `${TEXT.autoUpdateLastRun}：${TEXT.autoUpdateNever}`
+                  : `${TEXT.autoUpdateLastRun}：${formatTime(lastRunAt)} · ${autoUpdateStatusText(asString(lastRun.status))} · ${autoUpdateSummaryText(lastRun)}`,
+              ),
+              nextRunAt.length > 0
+                ? h('span', { style: S.fieldHint }, `${TEXT.autoUpdateNextRun}：${formatTime(nextRunAt)}`)
+                : null,
+              settings.autoUpdateMode === 'off'
+                ? null
+                : h(
+                    'button',
+                    {
+                      type: 'button',
+                      style: S.buttonSmall,
+                      disabled: autoRunBusy || savingSettings,
+                      onClick: () => void runAutoUpdateNow(),
+                    },
+                    autoRunBusy ? TEXT.autoUpdateRunning : TEXT.autoUpdateRunNow,
+                  ),
+            ),
+            h('div', { style: S.cardDesc }, TEXT.autoUpdateHint),
           ),
           h(
             'div',
@@ -6923,6 +7220,8 @@ window.__ModuleLoader__.load({
         orphanedDrafts,
         buildItemSaveBody,
         normalizeEntry,
+        normalizeSettings,
+        normalizeAutoUpdateInfo,
         normalizeMcpTools,
         normalizeMount,
         mountStateOf,

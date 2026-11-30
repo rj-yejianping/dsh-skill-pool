@@ -102,7 +102,15 @@ function mcpBoard(options = {}) {
   return {
     state: {
       version: 4,
-      settings: { enabled: true, mcpGate: options.mcpGate !== false, gateDefaultSkills: false },
+      settings: {
+        enabled: true,
+        mcpGate: options.mcpGate !== false,
+        gateDefaultSkills: false,
+        autoUpdateMode: 'off',
+        autoUpdateSchedule: 'daily',
+        autoUpdateTime: '03:00',
+        autoUpdateIntervalHours: 6,
+      },
       skills: {},
       mcp: { kb: entry },
       sources: {},
@@ -137,6 +145,42 @@ test('the settings Panel renders without undefined hook state', () => {
   assert.equal(typeof Panel, 'function', 'Panel was registered')
   boardSeed = null
   assert.doesNotThrow(() => renderPanel())
+})
+
+test('the settings tab renders the automatic-update card', () => {
+  boardSeed = mcpBoard()
+  hookSeeds = new Map([[5, 'settings']])
+  const html = renderPanel()
+  assert.ok(html.includes('Automatic source updates'), html)
+  assert.ok(html.includes('Check only'), html)
+  assert.ok(html.includes('Auto-pull'), html)
+  assert.ok(html.includes('Run time'), html)
+  // The daily clock input carries the stored default.
+  assert.ok(html.includes('03:00'), html)
+  assert.ok(html.includes('Never run'), html)
+  hookSeeds = new Map()
+})
+
+test('an enabled automatic schedule shows the run-now action', () => {
+  const board = mcpBoard()
+  board.state.settings.autoUpdateMode = 'update'
+  board.state.settings.autoUpdateLastRun = {
+    at: '2026-11-30T01:00:00.000Z',
+    mode: 'update',
+    status: 'ok',
+    checked: 3,
+    updated: 1,
+    errors: 0,
+  }
+  board.autoUpdate = { nextRunAt: '2026-12-01T03:00:00.000Z' }
+  boardSeed = board
+  hookSeeds = new Map([[5, 'settings']])
+  const html = renderPanel()
+  assert.ok(html.includes('Run now'), html)
+  assert.ok(html.includes('Completed'), html)
+  assert.ok(html.includes('checked 3 sources'), html)
+  assert.ok(html.includes('updated 1'), html)
+  hookSeeds = new Map()
 })
 
 test('a collapsed MCP row shows only its state, name, tool count and scope', () => {

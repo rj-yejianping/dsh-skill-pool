@@ -86,6 +86,118 @@ export const CHECK_STATUSES = ['up-to-date', 'update-available', 'error']
 export const SETTING_KEYS = ['enabled', 'mcpGate', 'gateDefaultSkills']
 
 /**
+ * What a scheduled run does when a Git source moved.
+ *
+ * `off` leaves the schedule dormant, `check` only records the new remote commit
+ * on the source, and `update` downloads and reinstalls the changed sources.
+ */
+export const AUTO_UPDATE_MODES = ['off', 'check', 'update']
+
+/** How a scheduled run picks its next time: one local clock time, or an interval. */
+export const AUTO_UPDATE_SCHEDULES = ['daily', 'interval']
+
+/** Outcomes of one automatic run, stored on the settings (§2.1). */
+export const AUTO_UPDATE_RUN_STATUSES = ['ok', 'partial', 'error']
+
+/** Default local clock time of the daily schedule (HH:MM, 24-hour). */
+export const DEFAULT_AUTO_UPDATE_TIME = '03:00'
+
+/** Default interval of the interval schedule, in hours. */
+export const DEFAULT_AUTO_UPDATE_INTERVAL_HOURS = 6
+
+/** Bounds of the interval schedule, in hours (one hour … one week). */
+export const AUTO_UPDATE_INTERVAL_MIN_HOURS = 1
+export const AUTO_UPDATE_INTERVAL_MAX_HOURS = 168
+
+/** 24-hour local clock time (`HH:MM`). */
+const TIME_OF_DAY_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+
+/**
+ * Normalize one local clock time.
+ * @param {unknown} value - candidate `HH:MM` text.
+ * @returns {string} the clock time, or the default when unusable.
+ */
+export function normalizeTimeOfDay(value) {
+  const text = optionalString(value, 5)
+  return TIME_OF_DAY_RE.test(text) ? text : DEFAULT_AUTO_UPDATE_TIME
+}
+
+/**
+ * Normalize the interval schedule to whole hours inside its allowed range.
+ * @param {unknown} value - candidate interval in hours.
+ * @returns {number} a whole number of hours in [{@link AUTO_UPDATE_INTERVAL_MIN_HOURS}, {@link AUTO_UPDATE_INTERVAL_MAX_HOURS}].
+ */
+export function normalizeIntervalHours(value) {
+  const hours = Number(value)
+  if (!Number.isFinite(hours)) return DEFAULT_AUTO_UPDATE_INTERVAL_HOURS
+  return Math.min(AUTO_UPDATE_INTERVAL_MAX_HOURS, Math.max(AUTO_UPDATE_INTERVAL_MIN_HOURS, Math.round(hours)))
+}
+
+/** Normalize one non-negative run counter. */
+function runCount(value) {
+  const count = Number(value)
+  if (!Number.isFinite(count) || count < 0) return 0
+  return Math.min(1_000_000, Math.floor(count))
+}
+
+/** Normalize the record of one automatic run. */
+function normalizeAutoUpdateRun(raw) {
+  if (!isObject(raw)) return undefined
+  const mode = raw.mode === 'update' ? 'update' : 'check'
+  return {
+    at: optionalString(raw.at, 64),
+    mode,
+    status: AUTO_UPDATE_RUN_STATUSES.includes(raw.status) ? raw.status : 'error',
+    checked: runCount(raw.checked),
+    updated: runCount(raw.updated),
+    errors: runCount(raw.errors),
+    error: optionalString(raw.error, 1024),
+  }
+}
+
+/**
+ * Normalize the settings section of one document.
+ *
+ * The automatic-update fields are optional on disk so a document written by an
+ * older version stays readable: `normalizeReadableState` validates the historic
+ * three switches as required, and this function fills the new ones with their
+ * defaults on the next write.
+ */
+function normalizeSettingsSection(raw) {
+  const source = isObject(raw) ? raw : {}
+  const settings = {
+    enabled: source.enabled !== false,
+    mcpGate: source.mcpGate !== false,
+    gateDefaultSkills: source.gateDefaultSkills === true,
+    autoUpdateMode: AUTO_UPDATE_MODES.includes(source.autoUpdateMode) ? source.autoUpdateMode : 'off',
+    autoUpdateSchedule: AUTO_UPDATE_SCHEDULES.includes(source.autoUpdateSchedule)
+      ? source.autoUpdateSchedule
+      : 'daily',
+    autoUpdateTime: normalizeTimeOfDay(source.autoUpdateTime),
+    autoUpdateIntervalHours: normalizeIntervalHours(source.autoUpdateIntervalHours),
+  }
+  const lastRun = normalizeAutoUpdateRun(source.autoUpdateLastRun)
+  if (lastRun !== undefined) settings.autoUpdateLastRun = lastRun
+  return settings
+}
+
+/**
+ * Record one automatic run on the settings section.
+ *
+ * Used by the scheduler through the web API; the panel route never writes this
+ * field, so the displayed outcome always comes from a real run.
+ *
+ * @param {object} state - normalized document.
+ * @param {object} run - run record from the scheduler.
+ * @returns {object} normalized document.
+ */
+export function recordAutoUpdateRun(state, run) {
+  const lastRun = normalizeAutoUpdateRun(run)
+  if (lastRun === undefined) return state
+  return normalizeState({ ...state, settings: { ...state.settings, autoUpdateLastRun: lastRun } })
+}
+
+/**
  * How one MCP member injects its tools into an Agent: `full` keeps the historic
  * behaviour (every tool is registered up front), `progressive` hides them behind
  * the member's discover tool until the Agent expands the service.
@@ -226,7 +338,7 @@ function cleanSubdir(value) {
 
 /** Default settings of a fresh document (§2.1). */
 export function defaultSettings() {
-  return { enabled: true, mcpGate: true, gateDefaultSkills: false }
+  return normalizeSettingsSection({})
 }
 
 /** A fresh, empty document. */
@@ -780,12 +892,7 @@ function deriveGroups(sources, skills) {
  * @returns {object} v4 document.
  */
 function migrateV3(source) {
-  const rawSettings = isObject(source.settings) ? source.settings : {}
-  const settings = {
-    enabled: rawSettings.enabled !== false,
-    mcpGate: rawSettings.mcpGate !== false,
-    gateDefaultSkills: rawSettings.gateDefaultSkills === true,
-  }
+  const settings = normalizeSettingsSection(source.settings)
   const sources = {}
   if (isObject(source.sources)) {
     for (const value of Object.values(source.sources)) {
@@ -844,12 +951,7 @@ export function normalizeState(raw) {
   if (source.version === LEGACY_VERSION) return normalizeState(migrateV3(source))
   if (source.version !== STATE_VERSION) return defaultState()
 
-  const rawSettings = isObject(source.settings) ? source.settings : {}
-  const settings = {
-    enabled: rawSettings.enabled !== false,
-    mcpGate: rawSettings.mcpGate !== false,
-    gateDefaultSkills: rawSettings.gateDefaultSkills === true,
-  }
+  const settings = normalizeSettingsSection(source.settings)
 
   const sources = {}
   if (isObject(source.sources)) {
@@ -936,7 +1038,30 @@ function requirePathList(value, what) {
   }
 }
 
-/** Validate the settings switches. v3 allowed some switches to be absent. */
+/** Validate the record of one automatic run. */
+function validateAutoUpdateRun(raw, what) {
+  requireObject(raw, what)
+  if (!AUTO_UPDATE_RUN_STATUSES.includes(raw.status)) invalidDocument(`${what}.status is unsupported`)
+  if (raw.mode !== undefined && raw.mode !== 'check' && raw.mode !== 'update') {
+    invalidDocument(`${what}.mode must be 'check' or 'update'`)
+  }
+  for (const key of ['checked', 'updated', 'errors']) {
+    if (raw[key] === undefined) continue
+    if (!Number.isInteger(raw[key]) || raw[key] < 0 || raw[key] > 1_000_000) {
+      invalidDocument(`${what}.${key} must be a non-negative integer`)
+    }
+  }
+  optionalStringField(raw.at, `${what}.at`, 64)
+  optionalStringField(raw.error, `${what}.error`, 1024)
+}
+
+/**
+ * Validate the settings switches. v3 allowed some switches to be absent.
+ *
+ * The automatic-update fields are validated when present but never required:
+ * a document written before this feature must stay readable instead of turning
+ * a routine upgrade into a fail-closed state error.
+ */
 function validateSettings(raw, { requireAll }) {
   requireObject(raw, 'settings')
   for (const key of SETTING_KEYS) {
@@ -944,6 +1069,31 @@ function validateSettings(raw, { requireAll }) {
     optionalBoolean(raw[key], `settings.${key}`)
   }
   if (typeof raw.enabled !== 'boolean') invalidDocument('settings.enabled must be a boolean')
+  if (raw.autoUpdateMode !== undefined && !AUTO_UPDATE_MODES.includes(raw.autoUpdateMode)) {
+    invalidDocument('settings.autoUpdateMode is unsupported')
+  }
+  if (raw.autoUpdateSchedule !== undefined && !AUTO_UPDATE_SCHEDULES.includes(raw.autoUpdateSchedule)) {
+    invalidDocument('settings.autoUpdateSchedule is unsupported')
+  }
+  if (raw.autoUpdateTime !== undefined) {
+    if (typeof raw.autoUpdateTime !== 'string' || !TIME_OF_DAY_RE.test(raw.autoUpdateTime)) {
+      invalidDocument('settings.autoUpdateTime must be a 24-hour HH:MM clock time')
+    }
+  }
+  if (raw.autoUpdateIntervalHours !== undefined) {
+    const hours = raw.autoUpdateIntervalHours
+    if (
+      typeof hours !== 'number' ||
+      !Number.isFinite(hours) ||
+      hours < AUTO_UPDATE_INTERVAL_MIN_HOURS ||
+      hours > AUTO_UPDATE_INTERVAL_MAX_HOURS
+    ) {
+      invalidDocument(
+        `settings.autoUpdateIntervalHours must be a number between ${AUTO_UPDATE_INTERVAL_MIN_HOURS} and ${AUTO_UPDATE_INTERVAL_MAX_HOURS}`,
+      )
+    }
+  }
+  if (raw.autoUpdateLastRun !== undefined) validateAutoUpdateRun(raw.autoUpdateLastRun, 'settings.autoUpdateLastRun')
 }
 
 /** Validate the optional inheritance markers of a v4 skill member. */
@@ -1210,6 +1360,18 @@ export function applySettingsPatch(state, patch) {
   const merged = { ...state.settings }
   for (const key of SETTING_KEYS) {
     if (typeof provided[key] === 'boolean') merged[key] = provided[key]
+  }
+  // The automatic-update schedule is editable from the panel; its last-run
+  // record is not part of a patch, because only a real run may write it.
+  if (AUTO_UPDATE_MODES.includes(provided.autoUpdateMode)) merged.autoUpdateMode = provided.autoUpdateMode
+  if (AUTO_UPDATE_SCHEDULES.includes(provided.autoUpdateSchedule)) {
+    merged.autoUpdateSchedule = provided.autoUpdateSchedule
+  }
+  if (typeof provided.autoUpdateTime === 'string' && TIME_OF_DAY_RE.test(provided.autoUpdateTime)) {
+    merged.autoUpdateTime = provided.autoUpdateTime
+  }
+  if (typeof provided.autoUpdateIntervalHours === 'number' && Number.isFinite(provided.autoUpdateIntervalHours)) {
+    merged.autoUpdateIntervalHours = normalizeIntervalHours(provided.autoUpdateIntervalHours)
   }
   return normalizeState({ ...state, settings: merged })
 }

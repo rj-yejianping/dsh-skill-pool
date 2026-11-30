@@ -522,3 +522,64 @@ test('import-dialog segments declare the border colour as a longhand', () => {
   assert.equal(selected.borderStyle, 'solid')
   assert.equal(selected.borderColor, 'transparent')
 })
+
+test('settings normalization defaults the automatic-update schedule', () => {
+  const defaults = plugin.boardState.normalizeSettings({ enabled: true })
+  assert.equal(defaults.autoUpdateMode, 'off')
+  assert.equal(defaults.autoUpdateSchedule, 'daily')
+  assert.equal(defaults.autoUpdateTime, '03:00')
+  assert.equal(defaults.autoUpdateIntervalHours, 6)
+  assert.equal(defaults.autoUpdateLastRun, undefined)
+})
+
+test('settings normalization keeps a valid schedule and its last-run record', () => {
+  const settings = plugin.boardState.normalizeSettings({
+    autoUpdateMode: 'update',
+    autoUpdateSchedule: 'interval',
+    autoUpdateTime: '23:10',
+    autoUpdateIntervalHours: 12,
+    autoUpdateLastRun: {
+      at: '2026-11-30T01:00:00.000Z',
+      mode: 'update',
+      status: 'partial',
+      checked: '2',
+      updated: 1,
+      errors: 1,
+    },
+  })
+  assert.equal(settings.autoUpdateMode, 'update')
+  assert.equal(settings.autoUpdateSchedule, 'interval')
+  assert.equal(settings.autoUpdateTime, '23:10')
+  assert.equal(settings.autoUpdateIntervalHours, 12)
+  assert.deepEqual(settings.autoUpdateLastRun, {
+    at: '2026-11-30T01:00:00.000Z',
+    mode: 'update',
+    status: 'partial',
+    checked: 2,
+    updated: 1,
+    errors: 1,
+    error: '',
+  })
+})
+
+test('settings normalization falls back on unusable schedule values', () => {
+  const settings = plugin.boardState.normalizeSettings({
+    autoUpdateMode: 'always',
+    autoUpdateSchedule: 'hourly',
+    autoUpdateTime: '7:30',
+    autoUpdateIntervalHours: 5,
+    autoUpdateLastRun: { status: 'ok' },
+  })
+  assert.equal(settings.autoUpdateMode, 'off')
+  assert.equal(settings.autoUpdateSchedule, 'daily')
+  assert.equal(settings.autoUpdateTime, '03:00')
+  assert.equal(settings.autoUpdateIntervalHours, 6)
+  assert.equal(settings.autoUpdateLastRun, undefined, 'a run record without a timestamp is dropped')
+})
+
+test('the next-run projection is normalized to an optional ISO string', () => {
+  assert.deepEqual(plugin.boardState.normalizeAutoUpdateInfo(undefined), { nextRunAt: '' })
+  assert.deepEqual(plugin.boardState.normalizeAutoUpdateInfo({ nextRunAt: '2026-12-01T03:00:00.000Z' }), {
+    nextRunAt: '2026-12-01T03:00:00.000Z',
+  })
+})

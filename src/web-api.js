@@ -19,6 +19,10 @@
 
 import {
   applySettingsPatch,
+  AUTO_UPDATE_INTERVAL_MAX_HOURS,
+  AUTO_UPDATE_INTERVAL_MIN_HOURS,
+  AUTO_UPDATE_MODES,
+  AUTO_UPDATE_SCHEDULES,
   cleanDescription,
   clearMcpToolConfig,
   DESCRIPTION_LIMIT,
@@ -28,6 +32,7 @@ import {
   newId,
   normalizeItemName,
   normalizePath,
+  recordAutoUpdateRun,
   redactMcpDefinition,
   removeItem,
   removeSource,
@@ -39,6 +44,7 @@ import {
   upsertItem,
   upsertSource,
 } from './store.js'
+import { nextRunAt } from './auto-update.js'
 import { buildInventory } from './inventory.js'
 import {
   effectiveEnabled,
@@ -348,7 +354,13 @@ export function registerWebApi({
         message: '状态已保存，但重新应用结果未知；活动会话可能保留旧限制。',
       }
     }
-    return json({ ok: true, state: publicState(state), ...extra, ...(warning === undefined ? {} : { warning }) })
+    return json({
+      ok: true,
+      state: publicState(state),
+      autoUpdate: { nextRunAt: nextAutoUpdateAt(state.settings) },
+      ...extra,
+      ...(warning === undefined ? {} : { warning }),
+    })
   }
 
   /** Resolve one stored Git token from the credential store. */
@@ -656,6 +668,9 @@ export function registerWebApi({
     return shared
   }
 
+  /** Next due time of the automatic schedule, as an ISO string (null when off). */
+  const nextAutoUpdateAt = (settings) => nextRunAt(settings, settings?.autoUpdateLastRun?.at, new Date())?.toISOString() ?? null
+
   // ---------------------------------------------------------------- handlers
 
   /** GET /dsh-skill-pool */
@@ -663,7 +678,14 @@ export function registerWebApi({
     try {
       const state = await readState()
       const inventory = await buildInventory(ctx, { state, libraryRoot: skillsRoot() })
-      return json({ ok: true, meta, state: publicState(state), inventory, mounts: mounts.status() })
+      return json({
+        ok: true,
+        meta,
+        state: publicState(state),
+        inventory,
+        mounts: mounts.status(),
+        autoUpdate: { nextRunAt: nextAutoUpdateAt(state.settings) },
+      })
     } catch (error) {
       if (error instanceof StateReadError) {
         logger?.warn?.(`[resource-pool] overview refused: ${error.message}`)
@@ -809,6 +831,31 @@ export function registerWebApi({
     for (const key of ['enabled', 'mcpGate', 'gateDefaultSkills']) {
       if (patch[key] !== undefined && typeof patch[key] !== 'boolean') {
         return failure('resource-pool/bad-settings', `${key} 必须是布尔值`)
+      }
+    }
+    if (patch.autoUpdateMode !== undefined && !AUTO_UPDATE_MODES.includes(patch.autoUpdateMode)) {
+      return failure('resource-pool/bad-settings', 'autoUpdateMode 必须是 off、check 或 update')
+    }
+    if (patch.autoUpdateSchedule !== undefined && !AUTO_UPDATE_SCHEDULES.includes(patch.autoUpdateSchedule)) {
+      return failure('resource-pool/bad-settings', 'autoUpdateSchedule 必须是 daily 或 interval')
+    }
+    if (patch.autoUpdateTime !== undefined) {
+      if (typeof patch.autoUpdateTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(patch.autoUpdateTime)) {
+        return failure('resource-pool/bad-settings', 'autoUpdateTime 必须是 24 小时制的 HH:MM')
+      }
+    }
+    if (patch.autoUpdateIntervalHours !== undefined) {
+      const hours = patch.autoUpdateIntervalHours
+      if (
+        typeof hours !== 'number' ||
+        !Number.isFinite(hours) ||
+        hours < AUTO_UPDATE_INTERVAL_MIN_HOURS ||
+        hours > AUTO_UPDATE_INTERVAL_MAX_HOURS
+      ) {
+        return failure(
+          'resource-pool/bad-settings',
+          `autoUpdateIntervalHours 必须是 ${AUTO_UPDATE_INTERVAL_MIN_HOURS}–${AUTO_UPDATE_INTERVAL_MAX_HOURS} 之间的数字`,
+        )
       }
     }
     try {
@@ -1609,17 +1656,18 @@ export function registerWebApi({
   }
 
   /**
-   * POST /dsh-skill-pool/source/check — compare each Git source's stored
-   * commit with the remote one *without downloading the archive*. One failing
-   * source is reported as `status: 'error'` in `results`; the route never 500s.
+   * Compare the requested Git sources with their remote commits, without
+   * downloading an archive. One failing source is reported as `status: 'error'`
+   * in `results` instead of failing the whole run.
+   *
+   * Split from the route so the scheduled auto-update can run the same checks in
+   * the background; the caller decides whether to re-apply the pool and how to
+   * answer.
+   *
+   * @param {string[]|undefined} ids - source ids to check; undefined checks every Git source.
+   * @returns {Promise<{state: object, results: object[], persisted: boolean}>} outcome.
    */
-  const sourceCheckRoute = async (request) => {
-    const body = await readBody(request)
-    let ids
-    if (body.ids !== undefined) {
-      if (!Array.isArray(body.ids)) return failure('resource-pool/bad-ids', 'ids 必须是字符串数组')
-      ids = body.ids.map((id) => textOf(id)).filter((id) => id.length > 0)
-    }
+  const runCheck = async (ids) => {
     const current = await readState()
     const targets = []
     if (ids !== undefined) {
@@ -1682,21 +1730,39 @@ export function registerWebApi({
     if (Object.keys(checks).length === 0) {
       // Nothing to record (no Git sources): the document is unchanged, so the
       // pool does not need re-applying.
-      return json({ ok: true, state: publicState(current), results })
+      return { state: current, results, persisted: false }
+    }
+    const state = await store.update((doc) => {
+      let next = doc
+      for (const [id, lastCheck] of Object.entries(checks)) {
+        const source = next.sources[id]
+        if (source === undefined) continue
+        // Only the check outcome is stored: `sha` keeps naming the commit that
+        // is actually installed, so update detection stays correct.
+        next = upsertSource(next, { ...source, lastCheck })
+      }
+      return next
+    })
+    return { state, results, persisted: true }
+  }
+
+  /**
+   * POST /dsh-skill-pool/source/check — compare each Git source's stored
+   * commit with the remote one without downloading the archive.
+   */
+  const sourceCheckRoute = async (request) => {
+    const body = await readBody(request)
+    let ids
+    if (body.ids !== undefined) {
+      if (!Array.isArray(body.ids)) return failure('resource-pool/bad-ids', 'ids 必须是字符串数组')
+      ids = body.ids.map((id) => textOf(id)).filter((id) => id.length > 0)
     }
     try {
-      const state = await store.update((doc) => {
-        let next = doc
-        for (const [id, lastCheck] of Object.entries(checks)) {
-          const source = next.sources[id]
-          if (source === undefined) continue
-          // Only the check outcome is stored: `sha` keeps naming the commit that
-          // is actually installed, so update detection stays correct.
-          next = upsertSource(next, { ...source, lastCheck })
-        }
-        return next
-      })
-      return committed(state, { results })
+      const outcome = await runCheck(ids)
+      if (!outcome.persisted) {
+        return json({ ok: true, state: publicState(outcome.state), results: outcome.results })
+      }
+      return committed(outcome.state, { results: outcome.results })
     } catch (error) {
       return stateFailure(error, 'resource-pool/check-failed', 500)
     }
@@ -1749,23 +1815,22 @@ export function registerWebApi({
   }
 
   /**
-   * POST /dsh-skill-pool/source/update-all — update several Git sources,
-   * cloning each repository once.
+   * Update several Git sources, cloning each repository once.
    *
-   * Four skills from one repository used to be four full clones. This route
-   * groups the sources by repository and branch, skips a group whose stored
-   * commits all match the remote, and downloads one tree per group. Every source
-   * is written to the document as soon as it lands, so the panel can poll and
-   * show progress instead of one spinner for the whole run.
+   * Four skills from one repository used to be four full clones. This groups the
+   * sources by repository and branch, skips a group whose stored commits all
+   * match the remote, and downloads one tree per group. Every source is written
+   * to the document as soon as it lands, so the panel can poll and show progress
+   * instead of one spinner for the whole run.
+   *
+   * Split from the route so the scheduled auto-update reuses it; the caller
+   * decides whether to re-apply the pool and how to answer.
+   *
+   * @param {string[]|undefined} ids - source ids to update; undefined updates every Git source.
+   * @param {{force?: boolean}} [options] - force reinstalls even when the commit is unchanged.
+   * @returns {Promise<{state: object, results: object[]}>} outcome.
    */
-  const sourceUpdateAllRoute = async (request) => {
-    const body = await readBody(request)
-    let ids
-    if (body.ids !== undefined) {
-      if (!Array.isArray(body.ids)) return failure('resource-pool/bad-ids', 'ids 必须是字符串数组')
-      ids = body.ids.map((id) => textOf(id)).filter((id) => id.length > 0)
-    }
-    const force = body.force === true
+  const runUpdateAll = async (ids, { force = false } = {}) => {
     const current = await readState()
     const results = []
     const targets = []
@@ -1788,61 +1853,195 @@ export function registerWebApi({
         if (source.kind === 'git') targets.push(source)
       }
     }
-    if (targets.length === 0) return committed(current, { results })
+    if (targets.length === 0) return { state: current, results }
 
     const tokens = new Map()
-    try {
-      for (const source of targets) tokens.set(source.id, await gitToken(source.tokenCredential))
-    } catch (error) {
-      return stateFailure(error, 'resource-pool/token-failed', 400)
-    }
+    for (const source of targets) tokens.set(source.id, await gitToken(source.tokenCredential))
 
-    try {
-      await updateGitSources({
-        sources: targets,
-        tokens,
-        force,
-        root: skillsRoot(),
-        onResult: async (row) => {
-          const id = textOf(row?.id)
-          const message = textOf(row?.error)
-          const sha = textOf(row?.sha)
-          const lastCheck = {
-            at: new Date().toISOString(),
-            status: message.length > 0 ? 'error' : 'up-to-date',
-            remote: sha,
-            error: message,
-          }
-          if (message.length > 0) {
-            results.push({ id, changed: false, installed: [], failures: [], error: message })
-            await store.update((doc) => {
-              const live = doc.sources[id]
-              if (live === undefined) return doc
-              return upsertSource(doc, { ...live, lastCheck })
-            })
-            return
-          }
-          const updated = { ...row, source: isObject(row?.source) ? row.source : {} }
+    await updateGitSources({
+      sources: targets,
+      tokens,
+      force,
+      root: skillsRoot(),
+      onResult: async (row) => {
+        const id = textOf(row?.id)
+        const message = textOf(row?.error)
+        const sha = textOf(row?.sha)
+        const lastCheck = {
+          at: new Date().toISOString(),
+          status: message.length > 0 ? 'error' : 'up-to-date',
+          remote: sha,
+          error: message,
+        }
+        if (message.length > 0) {
+          results.push({ id, changed: false, installed: [], failures: [], error: message })
           await store.update((doc) => {
             const live = doc.sources[id]
             if (live === undefined) return doc
-            return applySourceUpdate(doc, { ...live, lastCheck }, updated, lastCheck)
+            return upsertSource(doc, { ...live, lastCheck })
           })
-          results.push({
-            id,
-            changed: row?.changed === true,
-            installed: Array.isArray(row?.installed) ? row.installed : [],
-            failures: Array.isArray(row?.failures) ? row.failures : [],
-            via: textOf(row?.via),
-            sha,
-          })
-        },
-      })
+          return
+        }
+        const updated = { ...row, source: isObject(row?.source) ? row.source : {} }
+        await store.update((doc) => {
+          const live = doc.sources[id]
+          if (live === undefined) return doc
+          return applySourceUpdate(doc, { ...live, lastCheck }, updated, lastCheck)
+        })
+        results.push({
+          id,
+          changed: row?.changed === true,
+          installed: Array.isArray(row?.installed) ? row.installed : [],
+          failures: Array.isArray(row?.failures) ? row.failures : [],
+          via: textOf(row?.via),
+          sha,
+        })
+      },
+    })
+    const state = await readState()
+    return { state, results }
+  }
+
+  /**
+   * POST /dsh-skill-pool/source/update-all — update several Git sources,
+   * cloning each repository once.
+   */
+  const sourceUpdateAllRoute = async (request) => {
+    const body = await readBody(request)
+    let ids
+    if (body.ids !== undefined) {
+      if (!Array.isArray(body.ids)) return failure('resource-pool/bad-ids', 'ids 必须是字符串数组')
+      ids = body.ids.map((id) => textOf(id)).filter((id) => id.length > 0)
+    }
+    try {
+      const outcome = await runUpdateAll(ids, { force: body.force === true })
+      return committed(outcome.state, { results: outcome.results })
     } catch (error) {
       return stateFailure(error, 'resource-pool/update-failed', 400)
     }
-    const state = await readState()
-    return committed(state, { results })
+  }
+
+  /** One in-flight automatic run; a second trigger joins it instead of doubling downloads. */
+  let autoRunPromise = null
+
+  /**
+   * Persist one automatic run's outcome, best effort.
+   *
+   * A failed record must not fail the run itself: the sources were already
+   * checked or updated, and the panel can still show the per-source state.
+   *
+   * @param {object} summary - run summary.
+   * @returns {Promise<object|null>} the saved document, or null when the record failed.
+   */
+  const recordAutoRun = async (summary) => {
+    try {
+      return await store.update((doc) => recordAutoUpdateRun(doc, summary))
+    } catch (error) {
+      logger?.warn?.(
+        `[resource-pool] auto-update outcome not recorded: ${error instanceof Error ? error.message : String(error)}`,
+      )
+      return null
+    }
+  }
+
+  /**
+   * Run one automatic pass: check every Git source, and (in `update` mode)
+   * reinstall the sources whose remote commit moved.
+   *
+   * A second trigger while one is running joins the first instead of starting a
+   * parallel clone. Errors are recorded on the run so the panel can explain a
+   * failed night; the throwing path stays for the route to report the read
+   * problem that caused it.
+   *
+   * @param {'check'|'update'} mode - what to do with a discovered update.
+   * @returns {Promise<{summary: object, results: object[], state: object}>} outcome.
+   */
+  const runAutoUpdate = (mode) => {
+    if (autoRunPromise !== null) return autoRunPromise
+    const effective = mode === 'update' ? 'update' : 'check'
+    autoRunPromise = (async () => {
+      const startedAt = new Date().toISOString()
+      try {
+        const checked = await runCheck(undefined)
+        let state = checked.state
+        let updateResults = []
+        let updated = 0
+        if (effective === 'update') {
+          const moved = checked.results
+            .filter((row) => row.status === 'update-available')
+            .map((row) => row.id)
+          if (moved.length > 0) {
+            const outcome = await runUpdateAll(moved, { force: false })
+            updateResults = outcome.results
+            state = outcome.state
+            updated = updateResults.filter((row) => row.changed === true).length
+          }
+        }
+        const errors =
+          checked.results.filter((row) => row.status === 'error').length +
+          updateResults.filter((row) => textOf(row.error).length > 0).length
+        const summary = {
+          at: new Date().toISOString(),
+          mode: effective,
+          status: errors > 0 ? 'partial' : 'ok',
+          checked: checked.results.length,
+          updated,
+          errors,
+          error: errors > 0 ? `${errors} 个来源失败` : '',
+        }
+        const saved = await recordAutoRun(summary)
+        if (saved !== null) state = saved
+        // Skills changed on disk: re-apply before reporting so live sessions see
+        // the new pool, exactly like a panel-driven update does.
+        if (updated > 0) {
+          try {
+            await onChanged?.()
+          } catch (error) {
+            logger?.warn?.(
+              `[resource-pool] auto-update re-apply failed: ${error instanceof Error ? error.message : String(error)}`,
+            )
+          }
+        }
+        return {
+          summary: { ...summary, nextRunAt: saved === null ? null : nextAutoUpdateAt(saved.settings) },
+          results: [...checked.results, ...updateResults],
+          state,
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        await recordAutoRun({
+          at: startedAt,
+          mode: effective,
+          status: 'error',
+          checked: 0,
+          updated: 0,
+          errors: 1,
+          error: message,
+        })
+        throw error
+      }
+    })().finally(() => {
+      autoRunPromise = null
+    })
+    return autoRunPromise
+  }
+
+  /** POST /dsh-skill-pool/auto-update/run — run one automatic pass now. */
+  const autoUpdateRoute = async (request) => {
+    const body = await readBody(request)
+    const mode = body.mode === 'update' ? 'update' : body.mode === 'check' ? 'check' : ''
+    if (mode.length === 0) return failure('resource-pool/bad-mode', 'mode 必须是 check 或 update')
+    try {
+      const outcome = await runAutoUpdate(mode)
+      return json({
+        ok: true,
+        autoUpdate: outcome.summary,
+        results: outcome.results,
+        state: publicState(outcome.state),
+      })
+    } catch (error) {
+      return stateFailure(error, 'resource-pool/auto-update-failed', 500)
+    }
   }
 
   /** POST /dsh-skill-pool/source/delete — remove a source and its skills. */
@@ -1915,6 +2114,7 @@ export function registerWebApi({
     ['/skill/zip', ['POST'], guarded(skillZipRoute)],
     ['/source/git', ['POST'], guarded(sourceGitRoute)],
     ['/source/check', ['POST'], guarded(sourceCheckRoute)],
+    ['/auto-update/run', ['POST'], guarded(autoUpdateRoute)],
     ['/source/update', ['POST'], guarded(sourceUpdateRoute)],
     ['/source/update-all', ['POST'], guarded(sourceUpdateAllRoute)],
     ['/source/delete', ['POST'], guarded(sourceDeleteRoute)],
@@ -2080,5 +2280,5 @@ export function registerWebApi({
   // `routes` is the same array the transport registers, so a Node test can call
   // one handler directly without a web server. `testHooks` keeps the previous
   // scope-preservation seam working; existing callers ignore the whole object.
-  return { routes, testHooks: { captureEffectiveScopes, installItems } }
+  return { routes, testHooks: { captureEffectiveScopes, installItems }, autoUpdate: { run: runAutoUpdate, nextRunAt: nextAutoUpdateAt } }
 }
