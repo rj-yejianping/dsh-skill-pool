@@ -2214,9 +2214,28 @@ export function registerWebApi({
     await writeNodeResponse(await route[2](request), res)
   }
 
+  // Cordis resolves a service property through the Context the service was READ
+  // from, not the one that provided it. `connection.admit()` verifies the browser
+  // login through `connection.authentication`, so reading `connection` from a
+  // Context that declares only `webServer`+`connection` makes `admit` throw
+  // `cannot get property "connection.authentication" without inject` — and the
+  // outer catch turns that into a 500 for every signed-in request, so the panel
+  // can never load. Keep a scope that declares the registry and read `connection`
+  // from it per request; a host without that service (older releases) falls back
+  // to the plugin Context, where `admit` needs no such declaration.
+  let authCtx
+  ctx.inject(['connection', 'connection.authentication'], (loginCtx) => {
+    authCtx = loginCtx
+    return () => {
+      if (authCtx === loginCtx) authCtx = undefined
+    }
+  })
+
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     const webServer = webCtx.get('webServer')
     const connection = webCtx.get('connection')
+    /** Resolve Connection from the Context allowed to read its authentication registry. */
+    const liveConnection = () => (authCtx ?? webCtx).get('connection') ?? connection
     if (webServer === undefined || typeof webServer.register !== 'function' || typeof connection?.admit !== 'function') {
       registerFetchRoutes(webCtx, connection)
       return
@@ -2229,7 +2248,7 @@ export function registerWebApi({
           kind: 'prefix',
           path: ROUTE_PREFIX,
           handler: (req, res) => {
-            handleNodeRequest(connection, req, res).catch((error) => {
+            handleNodeRequest(liveConnection(), req, res).catch((error) => {
               logger?.warn?.(`[resource-pool] request failed: ${error instanceof Error ? error.message : String(error)}`)
               if (res.headersSent) {
                 try {
