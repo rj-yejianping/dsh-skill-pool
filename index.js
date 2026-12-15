@@ -112,10 +112,34 @@ export function apply(ctx, config = {}) {
 
   const meta = { version: VERSION, file, pluginName: 'dsh-skill-pool' }
 
+  // The one always-resident `<server>_discover` entry per progressive service.
+  // It reads the per-Agent record and expands through the same activation layer
+  // the pool already owns, so a discover call can never grant more than the pool
+  // would have. `enabled` is the activation layer's guard fact: without the
+  // global guard there is no backstop to a hidden schema, so progressive is off
+  // and no discover entry may be offered. Created before the Agent listeners
+  // because they refresh the per-Agent entry sets after every activation pass.
+  const disclosure = createMcpDisclosure({
+    ctx,
+    logger,
+    getState,
+    recordOf: activation.recordOf,
+    expandService: activation.expandService,
+    modeOf: (agent) => modeOf(ctx, agent),
+    workspaceOf: (agent) => workspaceOf(agent),
+    enabled: () => activation.progressiveAvailable,
+    defineTool,
+  })
+
   // Apply to existing Agents too: a plugin reload must not leave live sessions
   // ungated until they are recreated.
   ctx.inject(['agents'], () => {
-    void activation.reapplyAll()
+    void activation
+      .reapplyAll()
+      .then(() => disclosure.refresh())
+      .catch((error) => {
+        logger?.warn?.(`[skill-pool] re-apply of live Agents failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
   })
 
   ctx.on('agent/created', async ({ agent }) => {
@@ -124,9 +148,14 @@ export function apply(ctx, config = {}) {
     // this Agent has no previous gate, `applyToAgent` rejects: letting creation
     // continue would publish an Agent with no MCP restriction (fail-open).
     await activation.applyToAgent(agent)
+    // The discover entries this Agent may see follow from the record that pass
+    // just built: exactly the services that are activated, gated and still
+    // progressive for this Agent. Nothing is visible before this attach.
+    disclosure.attach(agent)
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
+    disclosure.forget(agent)
     activation.disposeAgent(agent)
   })
 
@@ -139,27 +168,12 @@ export function apply(ctx, config = {}) {
     const live = typeof registry?.list === 'function' ? registry.list() : []
     const agent = live.find((candidate) => candidate?.session?.id === sessionId || candidate?.id === sessionId)
     if (agent === undefined) return
-    void activation.applyToAgent(agent, { force: true, conservative: true }).catch((error) => {
-      logger?.warn?.(`[skill-pool] preset re-apply failed: ${error instanceof Error ? error.message : String(error)}`)
-    })
-  })
-
-  // The one always-resident `<server>_discover` entry per progressive service.
-  // It reads the per-Agent record and expands through the same activation layer
-  // the pool already owns, so a discover call can never grant more than the pool
-  // would have. `enabled` is the activation layer's guard fact: without the
-  // global guard there is no backstop to a hidden schema, so progressive is off
-  // and no discover entry may be offered.
-  const disclosure = createMcpDisclosure({
-    ctx,
-    logger,
-    getState,
-    recordOf: activation.recordOf,
-    expandService: activation.expandService,
-    modeOf: (agent) => modeOf(ctx, agent),
-    workspaceOf: (agent) => workspaceOf(agent),
-    enabled: () => activation.progressiveAvailable,
-    defineTool,
+    void activation
+      .applyToAgent(agent, { force: true, conservative: true })
+      .then(() => disclosure.attach(agent))
+      .catch((error) => {
+        logger?.warn?.(`[skill-pool] preset re-apply failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
   })
 
   /**

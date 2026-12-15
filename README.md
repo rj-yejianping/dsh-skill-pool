@@ -389,6 +389,13 @@ Loader 行本身只存在于运行时，重启即消失；插件激活后会按 
 - 测试：`test/mount.test.mjs` 覆盖"先删后建 + 等旧工具消失"，`test/web-api-mcp.test.mjs` 覆盖
   `/mcp/update` 的 remove→create 顺序与新 URL 落进新建行。
 
+### 0.7.2 discover 入口改为按 Agent 集合注册
+
+DSH 0.3 的 `ctx.tools.register` 只收一个参数，旧的 `{ when }` 第二参数被静默丢弃，discover 入口因此对每个
+Agent 常驻。现在改走 `ctx.tools.include(registry)` + `registry.set(agent, names)`：入口仍全局只注册一次，
+但每个 Agent 的可见集合由它自己的激活记录在 `attach()` 时算出（创建、切 preset、重新 apply、文档同步后都会刷新），
+未激活、gate 关闭、服务非渐进或状态不可读的 Agent 看不到入口。业务工具仍由原来的 restrict 层控制，权限矩阵不变。
+
 ### 0.7.0 定时检查 / 自动拉取
 
 - 新增 `src/auto-update.js`：Host 侧单计时器调度（`daily` 本地时间 / `interval` 每 N 小时），

@@ -4,8 +4,9 @@
  * A progressive service keeps its business tools out of the model request until
  * the Agent calls its one discover entry. This module owns that entry: it
  * derives the name, refuses conflicting or invalid names instead of renaming
- * silently, registers the tool globally behind a synchronous `when(context)`,
- * and implements the discover call itself.
+ * silently, registers it once in an Agent-scoped registry included with
+ * `ctx.tools.include`, pushes each Agent's visible set with
+ * `registry.set(agent, names)`, and implements the discover call itself.
  *
  * The controller is deliberately policy-free: it answers "may this Agent see
  * this service?" from the per-Agent record the activation layer maintains
@@ -26,6 +27,7 @@
 
 import { isAmbiguousMcpToolName, mcpServerOf, MCP_TOOL_PREFIX, toolActive } from './rules.js'
 import { cleanDescription } from './store.js'
+import { createAgentToolRegistry } from './agent-tools.js'
 
 /** Maximum model-facing tool name length accepted by the platform. */
 const NAME_LIMIT = 64
@@ -193,6 +195,19 @@ export function createMcpDisclosure({
   /** Whether a sync pass is running (guards synchronous `tools/change` re-entry). */
   let syncing = false
 
+  /**
+   * The Agent-scoped registry every discover entry lives in.
+   *
+   * Registration alone does not make an entry visible: each Agent's set names
+   * exactly the entries whose service is progressive for that Agent. DSH
+   * intersects this registry with its own restrictions when it assembles a
+   * step, so the per-Agent record the old `when` predicate read is now applied
+   * to the set instead.
+   */
+  const agentTools = createAgentToolRegistry()
+  /** Whether the registry is already included in this plugin's scope. */
+  let included = false
+
   /** Log a warning without ever letting logging break a sync. */
   const warn = (message) => {
     try {
@@ -339,6 +354,40 @@ export function createMcpDisclosure({
       return record.progressiveServers instanceof Set && record.progressiveServers.has(server)
     } catch {
       return false
+    }
+  }
+
+  /**
+   * Push one Agent's visible discover entries into the registry.
+   *
+   * The record the old `when` predicate read is evaluated here instead, once
+   * per Agent, and becomes the Agent's set. Call it after every activation
+   * pass for that Agent (creation, preset switch, re-apply) and after every
+   * sync that changes the entry set.
+   *
+   * @param {unknown} agent - live Agent object.
+   */
+  const attach = (agent) => {
+    try {
+      if (agent === null || typeof agent !== 'object') return
+      const names = []
+      for (const [server, entry] of entries) {
+        if (whenOf(server)({ agent })) names.push(entry.name)
+      }
+      agentTools.set(agent, names)
+    } catch (error) {
+      warn(`discover entries for an Agent could not be updated: ${messageOf(error)}`)
+    }
+  }
+
+  /** Refresh every live Agent (a sync changed the entry set). */
+  const refresh = () => {
+    try {
+      const registry = typeof ctx?.get === 'function' ? ctx.get('agents') : undefined
+      const live = typeof registry?.list === 'function' ? registry.list() : []
+      for (const agent of live) attach(agent)
+    } catch (error) {
+      warn(`live Agents could not be refreshed: ${messageOf(error)}`)
     }
   }
 
@@ -553,6 +602,16 @@ export function createMcpDisclosure({
         return
       }
 
+      // Per-Agent visibility needs an included registry: the entry is
+      // registered once here and each Agent's set decides whether it appears.
+      // A host without `include()` falls back to plain global registration, so
+      // the entries stay reachable even though they cannot be scoped.
+      const useRegistry = typeof tools.include === 'function'
+      if (useRegistry && !included) {
+        effectOf(() => tools.include(agentTools), 'resource-pool.agent-tools')
+        included = true
+      }
+
       // Removal is authoritative from our own registry: it must not depend on a
       // readable tool list.
       for (const server of [...entries.keys()]) {
@@ -630,7 +689,7 @@ export function createMcpDisclosure({
             ),
           })
           const dispose = effectOf(
-            () => tools.register(definition, { when: whenOf(server) }),
+            () => (useRegistry ? agentTools.register(definition) : tools.register(definition)),
             EFFECT_LABEL + server,
           )
           entries.set(server, {
@@ -643,6 +702,7 @@ export function createMcpDisclosure({
           warn(`discover entry for "${server}" could not be registered: ${messageOf(error)}`)
         }
       }
+      if (useRegistry) refresh()
     } catch (error) {
       // Registration problems are reported per service where possible; anything
       // that escapes here must still not break the caller's re-apply.
@@ -711,5 +771,5 @@ export function createMcpDisclosure({
     knownTargets = new Set()
   }
 
-  return { sync, dispose, statusOf, preflightOf }
+  return { sync, dispose, statusOf, preflightOf, attach, refresh, forget: (agent) => agentTools.forget(agent) }
 }

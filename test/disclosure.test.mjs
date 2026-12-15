@@ -41,6 +41,9 @@ function makeHarness(over = {}) {
     toolDenied: new Set(['mcp__alpha__read']),
   }
   const registered = new Map()
+  // Opt-in Agent-scoped registry: mirrors `ctx.tools.include(registry)`, which
+  // the host exposes so a plugin can answer `get(name, agent)` per Agent.
+  let included
   const expanded = []
   const warnings = []
   let onRegister
@@ -51,6 +54,18 @@ function makeHarness(over = {}) {
   let manager
   let schemasThrows = over.schemasThrows === true
   const tools = {
+    ...(over.agentScoped === true
+      ? {
+          include: (entryRegistry) => {
+            included = entryRegistry
+            return () => {
+              included = undefined
+            }
+          },
+          get: (name, agent) => included?.get(name, agent),
+          getAll: (agent) => included?.getAll(agent) ?? [],
+        }
+      : {}),
     schemas: () => {
       if (schemasThrows) throw new Error('tool registry is unavailable')
       // A globally registered tool is visible here, exactly as in the host.
@@ -96,6 +111,9 @@ function makeHarness(over = {}) {
   return {
     controller,
     registered,
+    tools,
+    /** The registry-held definition of one discover entry (Agent-scoped mode). */
+    entry: (name) => included?.get(name),
     expanded,
     warnings,
     record,
@@ -451,46 +469,56 @@ test('discover reports a failed expansion instead of success', async () => {
 })
 
 test('the discover registration is visible only to an activated, gated, progressive Agent', () => {
-  const h = makeHarness()
+  // Per-Agent visibility is the Agent's registry set, computed from its record
+  // when `attach` runs; DSH then intersects it with its own restrictions.
+  const h = makeHarness({ agentScoped: true, recordOf: (agent) => (agent?.id === 'a1' ? h.record : undefined) })
+  const agent = { id: 'a1' }
   h.controller.sync(h.state)
-  const when = h.registered.get('alpha_discover').when
-  assert.equal(when({ agent: { id: 'a1' } }), true)
-  assert.equal(when({}), false)
-  assert.equal(when(undefined), false)
+  h.controller.attach(agent)
+  assert.notEqual(h.tools.get('alpha_discover', agent), undefined)
+  h.controller.attach({ id: 'other' })
+  assert.equal(h.tools.get('alpha_discover', { id: 'other' }), undefined)
   h.record.activated = false
-  assert.equal(when({ agent: { id: 'a1' } }), false)
+  h.controller.attach(agent)
+  assert.equal(h.tools.get('alpha_discover', agent), undefined)
   h.record.activated = true
   h.record.gateMcp = false
-  assert.equal(when({ agent: { id: 'a1' } }), false)
+  h.controller.attach(agent)
+  assert.equal(h.tools.get('alpha_discover', agent), undefined)
   h.record.gateMcp = true
   h.record.progressiveServers.clear()
-  assert.equal(when({ agent: { id: 'a1' } }), false)
+  h.controller.attach(agent)
+  assert.equal(h.tools.get('alpha_discover', agent), undefined)
 })
 
 test('an unreadable-state fallback record hides the entry and answers state-unavailable', async () => {
-  const h = makeHarness()
+  const h = makeHarness({ agentScoped: true })
+  const agent = { id: 'a1' }
   h.controller.sync(h.state)
   // The conservative activation keeps activated/gateMcp/snapshots but denies
   // every visible tool because the document was unreadable.
   h.record.conservative = true
   h.record.stateUnreadable = true
   h.record.toolDenied = new Set(['mcp__alpha__search', 'mcp__alpha__read'])
-  assert.equal(h.registered.get('alpha_discover').when({ agent: { id: 'a1' } }), false)
-  const payload = await h.registered.get('alpha_discover').execute({}, { agent: {} })
+  h.controller.attach(agent)
+  assert.equal(h.tools.get('alpha_discover', agent), undefined)
+  const payload = await h.entry('alpha_discover').execute({}, { agent: {} })
   assert.deepEqual(payload, { ok: false, error: 'state-unavailable' })
   assert.deepEqual(h.expanded, [])
 })
 
 test('a successful apply that merely retained an invisible layer still offers discover', async () => {
-  const h = makeHarness()
+  const h = makeHarness({ agentScoped: true })
+  const agent = { id: 'a1' }
   h.controller.sync(h.state)
   // A successful apply can set `conservative` for its refresh semantics (an old
   // layer covers a currently invisible name) without the document being
   // unreadable. That must not hide the discover entry.
   h.record.conservative = true
   assert.equal(h.record.stateUnreadable, undefined)
-  assert.equal(h.registered.get('alpha_discover').when({ agent: { id: 'a1' } }), true)
-  const payload = await h.registered.get('alpha_discover').execute({}, { agent: {} })
+  h.controller.attach(agent)
+  assert.notEqual(h.tools.get('alpha_discover', agent), undefined)
+  const payload = await h.entry('alpha_discover').execute({}, { agent: {} })
   assert.equal(payload.ok, true)
   assert.equal(payload.service, 'alpha')
   assert.deepEqual(h.expanded, ['alpha'])
