@@ -56,6 +56,7 @@ import {
   resolvePool,
 } from './rules.js'
 import { mcpServerOffline } from './disclosure.js'
+import { canReadToolSurface, toolSurface } from './tool-surface.js'
 import { DEFAULT_PROBE_INTERVAL_MS, DEFAULT_PROBE_TIMEOUT_MS, mountServer } from './mount.js'
 import {
   buildMcpConfig,
@@ -1006,13 +1007,8 @@ export function registerWebApi({
   /** Read the global tool schemas, or `null` when the service is unavailable. */
   const toolSchemas = () => {
     const tools = ctx.get('tools')
-    if (tools === undefined || tools === null || typeof tools.schemas !== 'function') return null
-    try {
-      const schemas = tools.schemas()
-      return Array.isArray(schemas) ? schemas : null
-    } catch {
-      return null
-    }
+    if (!canReadToolSurface(tools)) return null
+    return toolSurface(tools)
   }
 
   /** Report one unknown MCP member as a 404 instead of silently saving nothing. */

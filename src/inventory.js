@@ -19,6 +19,7 @@ import { join } from 'node:path'
 import { listLibrarySkills } from './library.js'
 import { isAmbiguousMcpToolName, MCP_TOOL_PREFIX, effectiveEnabled, effectiveScope, groupKeyOfSource, mcpServerOf } from './rules.js'
 import { mcpEntryId } from './uploads.js'
+import { canReadToolSurface, toolSurface } from './tool-surface.js'
 
 /** Provider name the library provider registers under (must match §3). */
 const LIBRARY_PROVIDER = 'resource-pool'
@@ -215,20 +216,19 @@ export function collectMcpServers(ctx) {
   }
 
   const tools = optional(ctx, 'tools')
-  if (tools !== undefined && typeof tools.schemas === 'function') {
-    try {
-      for (const schema of tools.schemas()) {
-        const name = schema?.name
-        if (typeof name !== 'string' || !name.startsWith(MCP_TOOL_PREFIX)) continue
-        // An ambiguous public name cannot be attributed to a server safely; the
-        // activation layer denies it, so showing it under a prefix would mislead.
-        if (isAmbiguousMcpToolName(name)) continue
-        const server = mcpServerOf(name)
-        if (server.length === 0) continue
-        ensure(server).tools.push(name)
-      }
-    } catch {
-      /* tool runtime unavailable; loader rows may still describe servers */
+  const listed = canReadToolSurface(tools) ? toolSurface(tools) : null
+  if (listed !== null) {
+    // Only a readable surface can attribute tools to servers; an unreadable one
+    // falls through to the loader rows, which still describe the servers.
+    for (const schema of listed) {
+      const name = schema?.name
+      if (typeof name !== 'string' || !name.startsWith(MCP_TOOL_PREFIX)) continue
+      // An ambiguous public name cannot be attributed to a server safely; the
+      // activation layer denies it, so showing it under a prefix would mislead.
+      if (isAmbiguousMcpToolName(name)) continue
+      const server = mcpServerOf(name)
+      if (server.length === 0) continue
+      ensure(server).tools.push(name)
     }
   }
 

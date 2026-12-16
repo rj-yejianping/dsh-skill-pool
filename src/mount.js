@@ -10,6 +10,7 @@
  */
 
 import { isAmbiguousMcpToolName, mcpServerOf } from './rules.js'
+import { toolSurface } from './tool-surface.js'
 import { removeMcpServer, upsertMcpServer } from './uploads.js'
 
 /** Default readiness window for one MCP mount (§6: 20s). */
@@ -36,19 +37,15 @@ export const DEFAULT_SETTLE_MS = 2_000
  * @returns {boolean} true when the server exposed at least one tool.
  */
 export function hasServerTools(ctx, serverName) {
-  const tools = ctx.get('tools')
-  if (tools === undefined || typeof tools.schemas !== 'function') return false
-  try {
-    return tools.schemas().some((schema) => {
-      const name = schema?.name
-      if (typeof name !== 'string' || !name.startsWith('mcp__')) return false
-      // A name that cannot be attributed to exactly one server must not make
-      // another server look ready (e.g. `mcp__a___b` from server `a_`).
-      return !isAmbiguousMcpToolName(name) && mcpServerOf(name) === serverName
-    })
-  } catch {
-    return false
-  }
+  const listed = toolSurface(ctx.get('tools'))
+  if (listed === null) return false
+  return listed.some((schema) => {
+    const name = schema?.name
+    if (typeof name !== 'string' || !name.startsWith('mcp__')) return false
+    // A name that cannot be attributed to exactly one server must not make
+    // another server look ready (e.g. `mcp__a___b` from server `a_`).
+    return !isAmbiguousMcpToolName(name) && mcpServerOf(name) === serverName
+  })
 }
 
 /**

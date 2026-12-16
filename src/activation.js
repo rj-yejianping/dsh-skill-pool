@@ -37,6 +37,7 @@ import { librarySkillsRoot } from './library.js'
 import { mcpGuardReason } from './mcp-guard.js'
 import { createLibraryProvider } from './provider.js'
 import { isAmbiguousMcpToolName, mcpServerOf, MCP_TOOL_PREFIX, resolvePool, toolActive } from './rules.js'
+import { canReadToolSurface, readToolSurface, toolSurface } from './tool-surface.js'
 
 /** Labels of effects that restrict the MCP tool surface (normal or fallback). */
 const RESTRICT_LABELS = new Set(['mcp-restrict', 'mcp-restrict-fallback'])
@@ -191,20 +192,14 @@ export function createActivation({ ctx, getState, logger, libraryRoot = () => li
 
   /** Read the currently visible MCP public names, or `null` when unreadable. */
   const visibleMcpNameSet = () => {
-    const tools = ctx.get('tools')
-    if (tools === undefined || typeof tools.schemas !== 'function') return null
-    try {
-      const schemas = tools.schemas()
-      if (!Array.isArray(schemas)) return null
-      const names = new Set()
-      for (const schema of schemas) {
-        const name = schema?.name
-        if (typeof name === 'string' && name.startsWith(MCP_TOOL_PREFIX)) names.add(name)
-      }
-      return names
-    } catch {
-      return null
+    const schemas = toolSurface(ctx.get('tools'))
+    if (schemas === null) return null
+    const names = new Set()
+    for (const schema of schemas) {
+      const name = schema?.name
+      if (typeof name === 'string' && name.startsWith(MCP_TOOL_PREFIX)) names.add(name)
     }
+    return names
   }
 
   /** Whether two name sets contain exactly the same names. */
@@ -446,11 +441,11 @@ export function createActivation({ ctx, getState, logger, libraryRoot = () => li
    */
   const applyConservativeGate = (agent) => {
     const tools = ctx.get('tools')
-    if (tools === undefined || typeof tools.schemas !== 'function') {
+    if (!canReadToolSurface(tools)) {
       throw new Error('global tools service is unavailable')
     }
-    const schemas = tools.schemas()
-    if (!Array.isArray(schemas)) throw new Error('global tool list is not an array')
+    const schemas = toolSurface(tools)
+    if (schemas === null) throw new Error('global tool list is not an array')
     const visible = schemas
       .map((schema) => schema?.name)
       .filter((name) => typeof name === 'string' && name.startsWith(MCP_TOOL_PREFIX))
@@ -691,23 +686,22 @@ export function createActivation({ ctx, getState, logger, libraryRoot = () => li
       // A missing/unreadable global tool surface is not "nothing to hide": it
       // means the MCP gate cannot be established. Treat it as an activation
       // failure instead of publishing an Agent without its deny layer.
-      if (tools === undefined || typeof tools.schemas !== 'function') {
+      if (!canReadToolSurface(tools)) {
         throw new Error('MCP gate is required but the global tools service is unavailable')
       }
+      let gateList
       try {
-        schemas = tools.schemas()
+        gateList = readToolSurface(tools)
       } catch (error) {
         throw new Error('MCP gate is required but the global tool list could not be read', { cause: error })
       }
-      if (!Array.isArray(schemas)) throw new Error('MCP gate is required but the global tool list is not an array')
-    } else if (poolEnabled && tools !== undefined && typeof tools.schemas === 'function') {
-      try {
-        const listed = tools.schemas()
-        if (Array.isArray(listed)) schemas = listed
-      } catch {
-        // Gate off: losing the tool surface cannot fail this activation. Old
-        // per-tool layers are retained below, so this does not open the gate.
-      }
+      if (gateList === null) throw new Error('MCP gate is required but the global tool list is not an array')
+      schemas = gateList
+    } else if (poolEnabled && canReadToolSurface(tools)) {
+      // Gate off: losing the tool surface cannot fail this activation. Old
+      // per-tool layers are retained below, so this does not open the gate.
+      const listed = toolSurface(tools)
+      if (listed !== null) schemas = listed
     }
     for (const schema of schemas ?? []) {
       const name = schema?.name

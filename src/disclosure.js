@@ -28,6 +28,7 @@
 import { isAmbiguousMcpToolName, mcpServerOf, MCP_TOOL_PREFIX, toolActive } from './rules.js'
 import { cleanDescription } from './store.js'
 import { createAgentToolRegistry } from './agent-tools.js'
+import { canReadToolSurface, toolSurface } from './tool-surface.js'
 
 /** Maximum model-facing tool name length accepted by the platform. */
 const NAME_LIMIT = 64
@@ -258,16 +259,12 @@ export function createMcpDisclosure({
   /** Read the global tool schemas, or report that they are unavailable. */
   const readSchemas = () => {
     const tools = toolsOf()
-    if (tools === undefined || typeof tools.schemas !== 'function') {
+    if (!canReadToolSurface(tools)) {
       return { ok: false, error: 'the global tools service is unavailable' }
     }
-    try {
-      const schemas = tools.schemas()
-      if (!Array.isArray(schemas)) return { ok: false, error: 'the global tool list is not an array' }
-      return { ok: true, schemas }
-    } catch (error) {
-      return { ok: false, error: `the global tool list could not be read: ${messageOf(error)}` }
-    }
+    const schemas = toolSurface(tools)
+    if (schemas === null) return { ok: false, error: 'the global tool list is not an array' }
+    return { ok: true, schemas }
   }
 
   /**
