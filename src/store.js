@@ -39,6 +39,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { homedir } from 'node:os'
 import { groupKeyOfSource } from './rules.js'
+import { cleanProxyUrl } from './proxy.js'
 
 /** Current document version. */
 export const STATE_VERSION = 4
@@ -175,6 +176,7 @@ function normalizeSettingsSection(raw) {
       : 'daily',
     autoUpdateTime: normalizeTimeOfDay(source.autoUpdateTime),
     autoUpdateIntervalHours: normalizeIntervalHours(source.autoUpdateIntervalHours),
+    proxy: cleanProxyUrl(source.proxy),
   }
   const lastRun = normalizeAutoUpdateRun(source.autoUpdateLastRun)
   if (lastRun !== undefined) settings.autoUpdateLastRun = lastRun
@@ -1094,6 +1096,12 @@ function validateSettings(raw, { requireAll }) {
     }
   }
   if (raw.autoUpdateLastRun !== undefined) validateAutoUpdateRun(raw.autoUpdateLastRun, 'settings.autoUpdateLastRun')
+  if (raw.proxy !== undefined) {
+    optionalStringField(raw.proxy, 'settings.proxy', 512)
+    if (typeof raw.proxy === 'string' && raw.proxy.trim().length > 0 && cleanProxyUrl(raw.proxy).length === 0) {
+      invalidDocument('settings.proxy is not a valid proxy URL')
+    }
+  }
 }
 
 /** Validate the optional inheritance markers of a v4 skill member. */
@@ -1372,6 +1380,9 @@ export function applySettingsPatch(state, patch) {
   }
   if (typeof provided.autoUpdateIntervalHours === 'number' && Number.isFinite(provided.autoUpdateIntervalHours)) {
     merged.autoUpdateIntervalHours = normalizeIntervalHours(provided.autoUpdateIntervalHours)
+  }
+  if (typeof provided.proxy === 'string') {
+    merged.proxy = cleanProxyUrl(provided.proxy)
   }
   return normalizeState({ ...state, settings: merged })
 }

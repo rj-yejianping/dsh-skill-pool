@@ -285,6 +285,18 @@ window.__ModuleLoader__.load({
         version: '版本',
         settingsSaved: '设置已保存',
         settingsSaving: '保存中…',
+        proxyTitle: '下载代理',
+        proxyLabel: '代理地址',
+        proxyPlaceholder: 'http://127.0.0.1:7890 或 socks5://127.0.0.1:1080',
+        proxyHint:
+          '仅作用于技能池自身的 GitHub / GitLab skill 下载，不修改系统或其它插件的网络设置。支持 HTTP_PROXY / HTTPS_PROXY 形式的 http://、https:// 地址，或 socks5://（socks5h://）地址；留空表示直连。保存后立即生效。',
+        proxySave: '保存代理',
+        proxyTest: '测试连接',
+        proxyTesting: '测试中…',
+        proxyEmpty: '请先填写代理地址',
+        proxyTestPassed: '连接成功（HTTP {status}，{ms} ms）',
+        proxyTestHttpFailed: '代理已连通，但目标返回 HTTP {status}',
+        proxyTestFailed: '连接失败：{message}',
         autoUpdateTitle: '自动更新来源',
         autoUpdateHint:
           '后台按计划检查 Git 来源：只检查会更新来源状态；自动拉取会把有新提交的技能重新装进池中。改动即时生效，关闭技能池总开关时不会运行。',
@@ -575,6 +587,18 @@ window.__ModuleLoader__.load({
         version: 'Version',
         settingsSaved: 'Settings saved',
         settingsSaving: 'Saving…',
+        proxyTitle: 'Download proxy',
+        proxyLabel: 'Proxy URL',
+        proxyPlaceholder: 'http://127.0.0.1:7890 or socks5://127.0.0.1:1080',
+        proxyHint:
+          'Applies only to this skill pool\u2019s GitHub / GitLab downloads; it never changes system or other plugins\u2019 network settings. Accepts an http:// or https:// HTTP_PROXY / HTTPS_PROXY address, or a socks5:// (socks5h://) address; leave empty for direct access. Takes effect after saving.',
+        proxySave: 'Save proxy',
+        proxyTest: 'Test connection',
+        proxyTesting: 'Testing…',
+        proxyEmpty: 'Enter a proxy URL first',
+        proxyTestPassed: 'Connected (HTTP {status}, {ms} ms)',
+        proxyTestHttpFailed: 'Proxy reached, but the target returned HTTP {status}',
+        proxyTestFailed: 'Connection failed: {message}',
         autoUpdateTitle: 'Automatic source updates',
         autoUpdateHint:
           'Checks Git sources in the background on schedule: check-only refreshes the source status, auto-pull reinstalls skills whose remote commit moved. Changes apply immediately; a disabled pool never runs it.',
@@ -637,6 +661,7 @@ window.__ModuleLoader__.load({
       autoUpdateSchedule: 'daily',
       autoUpdateTime: '03:00',
       autoUpdateIntervalHours: 6,
+      proxy: '',
     })
     const EMPTY_INVENTORY = Object.freeze({
       skills: [],
@@ -1132,6 +1157,7 @@ window.__ModuleLoader__.load({
         autoUpdateIntervalHours: [1, 2, 3, 6, 12, 24, 48, 72, 168].includes(Number(source.autoUpdateIntervalHours))
           ? Number(source.autoUpdateIntervalHours)
           : 6,
+        proxy: asString(source.proxy).trim(),
       }
       const lastRun = normalizeAutoUpdateRun(source.autoUpdateLastRun)
       if (lastRun !== null) settings.autoUpdateLastRun = lastRun
@@ -2919,6 +2945,9 @@ window.__ModuleLoader__.load({
       const [mcpMenu, setMcpMenu] = useState('')
       // Server name whose edit dialog is open, or ''.
       const [mcpEditor, setMcpEditor] = useState('')
+      const [proxyDraft, setProxyDraft] = useState(null)
+      const [proxyTestResult, setProxyTestResult] = useState(null)
+      const proxyDraftRef = useRef(null)
       // Set right after `loadMcpTools` exists; a disclosure save uses it to
       // refresh the card's discover status (the callback is defined earlier).
       const loadMcpToolsRef = useRef(null)
@@ -4106,11 +4135,13 @@ window.__ModuleLoader__.load({
             )
             flash(TEXT.settingsSaved)
             surfaceWarning(payload)
+            return true
           } catch (cause) {
             if (mounted.current) {
               setError(messageOf(cause))
               void loadBoard({ silent: true })
             }
+            return false
           } finally {
             if (mounted.current) setBusyKey('settings', false)
           }
@@ -4145,6 +4176,65 @@ window.__ModuleLoader__.load({
           }
         },
         [flash, setBusyKey, surfaceWarning, settings.autoUpdateMode],
+      )
+
+      /** Save the draft proxy address (empty clears the panel override). */
+      const saveProxy = useCallback(
+        async () => {
+          const current = boardRef.current ? boardRef.current.state.settings : DEFAULT_SETTINGS
+          const draft = proxyDraftRef.current
+          const value = draft !== null ? asString(draft) : asString(current.proxy)
+          const ok = await saveSettings({ proxy: value.trim() })
+          if (ok && mounted.current) {
+            proxyDraftRef.current = null
+            setProxyDraft(null)
+            setProxyTestResult(null)
+          }
+        },
+        [saveSettings],
+      )
+
+      /** Probe GitHub through the draft (or saved) proxy without saving it. */
+      const testProxy = useCallback(
+        async () => {
+          const current = boardRef.current ? boardRef.current.state.settings : DEFAULT_SETTINGS
+          const draft = proxyDraftRef.current
+          const value = (draft !== null ? asString(draft) : asString(current.proxy)).trim()
+          if (value.length === 0) {
+            setProxyTestResult({ state: 'error', message: TEXT.proxyEmpty })
+            return
+          }
+          setBusyKey('proxy-test', true)
+          setProxyTestResult({ state: 'testing', message: '' })
+          try {
+            const payload = await request(`${API}/proxy/test`, { method: 'POST', body: { proxy: value } })
+            if (!mounted.current) return
+            const result = asObject(payload.result)
+            const ms = Number.isFinite(Number(result.ms)) ? Math.round(Number(result.ms)) : 0
+            if (result.reachable === true) {
+              setProxyTestResult({
+                state: 'ok',
+                message: tf('proxyTestPassed', { status: asString(result.status) || '200', ms }),
+              })
+            } else {
+              const status = countOf(result.status)
+              setProxyTestResult({
+                state: 'error',
+                message:
+                  status > 0
+                    ? tf('proxyTestHttpFailed', { status: String(status) })
+                    : tf('proxyTestFailed', { message: asString(result.error) || TEXT.networkFailed }),
+              })
+            }
+          } catch (cause) {
+            if (mounted.current) {
+              setProxyTestResult({ state: 'error', message: tf('proxyTestFailed', { message: messageOf(cause) }) })
+            }
+          } finally {
+            if (mounted.current) setBusyKey('proxy-test', false)
+          }
+        },
+        [setBusyKey],
       )
 
       /** Persist the pending scope of one group (debounced by `updateGroup`). */
@@ -6095,6 +6185,9 @@ window.__ModuleLoader__.load({
       function renderSettings() {
         const savingSettings = isBusy('settings')
         const autoRunBusy = isBusy('auto-update')
+        const proxyTestBusy = isBusy('proxy-test')
+        const proxyValue = proxyDraft !== null ? asString(proxyDraft) : asString(settings.proxy)
+        const proxyDirty = proxyValue.trim() !== asString(settings.proxy)
         const lastRun = asObject(settings.autoUpdateLastRun)
         const lastRunAt = asString(lastRun.at)
         const nextRunAt = asString(asObject(board && board.autoUpdate).nextRunAt)
@@ -6277,6 +6370,75 @@ window.__ModuleLoader__.load({
                   ),
             ),
             h('div', { style: S.cardDesc }, TEXT.autoUpdateHint),
+          ),
+          h(
+            'div',
+            { style: S.card },
+            h(
+              'div',
+              { style: S.cardHead },
+              h(
+                'div',
+                { style: S.cardTitleRow },
+                h('span', { style: S.cardTitle }, TEXT.proxyTitle),
+                savingSettings ? h('span', { style: S.savingDot }, TEXT.settingsSaving) : null,
+              ),
+            ),
+            h(
+              'div',
+              { style: S.row },
+              h('span', { style: S.fieldLabel }, TEXT.proxyLabel),
+              h('input', {
+                type: 'text',
+                value: proxyValue,
+                placeholder: TEXT.proxyPlaceholder,
+                disabled: savingSettings,
+                style: { ...S.input, flex: 1, minWidth: 0 },
+                onChange: (event) => {
+                  const next = asString(event && event.target && event.target.value)
+                  proxyDraftRef.current = next
+                  setProxyDraft(next)
+                  setProxyTestResult(null)
+                },
+                onKeyDown: (event) => {
+                  if (event && event.key === 'Enter') {
+                    if (typeof event.preventDefault === 'function') event.preventDefault()
+                    void saveProxy()
+                  }
+                },
+              }),
+            ),
+            h(
+              'div',
+              { style: SX.autoStatus },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  style: S.buttonSmall,
+                  disabled: savingSettings || !proxyDirty,
+                  onClick: () => void saveProxy(),
+                },
+                savingSettings ? TEXT.settingsSaving : TEXT.proxySave,
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  style: S.buttonSmall,
+                  disabled: proxyTestBusy || savingSettings || proxyValue.trim().length === 0,
+                  onClick: () => void testProxy(),
+                },
+                proxyTestBusy ? TEXT.proxyTesting : TEXT.proxyTest,
+              ),
+              proxyTestResult && proxyTestResult.state === 'ok'
+                ? h('span', { style: S.onText }, asString(proxyTestResult.message))
+                : null,
+              proxyTestResult && proxyTestResult.state === 'error'
+                ? h('span', { style: S.offText }, asString(proxyTestResult.message))
+                : null,
+            ),
+            h('div', { style: S.cardDesc }, TEXT.proxyHint),
           ),
           h(
             'div',

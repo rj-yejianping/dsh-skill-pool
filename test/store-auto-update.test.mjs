@@ -158,3 +158,36 @@ test('recordAutoUpdateRun normalizes counters and the outcome status', () => {
     error: '',
   })
 })
+
+test('proxy setting defaults to direct and round-trips through state patches', () => {
+  assert.equal(defaultSettings().proxy, '')
+  const legacy = normalizeReadableState(legacyDocument())
+  assert.equal(legacy.settings.proxy, '')
+
+  const state = normalizeState(
+    legacyDocument({
+      settings: {
+        enabled: true,
+        mcpGate: true,
+        gateDefaultSkills: false,
+        proxy: 'socks5://127.0.0.1:1080',
+      },
+    }),
+  )
+  assert.equal(state.settings.proxy, 'socks5://127.0.0.1:1080')
+  const patched = applySettingsPatch(state, { proxy: 'HTTP_PROXY=http://user:pass@proxy.local:8080' })
+  assert.equal(patched.settings.proxy, 'http://user:pass@proxy.local:8080')
+  const cleared = applySettingsPatch(patched, { proxy: '' })
+  assert.equal(cleared.settings.proxy, '')
+})
+
+test('an unreadable proxy value is refused on read instead of silently enabled', () => {
+  const document = legacyDocument({
+    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxy: 'ftp://proxy.local:21' },
+  })
+  assert.throws(() => normalizeReadableState(document), StateReadError)
+  const nonString = legacyDocument({
+    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxy: 42 },
+  })
+  assert.throws(() => normalizeReadableState(nonString), StateReadError)
+})

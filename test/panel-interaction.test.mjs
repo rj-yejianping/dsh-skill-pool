@@ -263,6 +263,26 @@ globalThis.fetch = async (url, init = {}) => {
     }
   } else if (target.includes('/mcp/describe')) {
     payload = { ok: true, description: describeText }
+  } else if (target.includes('/proxy/test')) {
+    const body = JSON.parse(init.body || '{}')
+    const failed = String(body.proxy).includes('unreachable')
+    payload = {
+      ok: true,
+      result: {
+        reachable: !failed,
+        status: failed ? 0 : 200,
+        ms: 12,
+        error: failed ? '连接被拒绝' : '',
+        proxy: body.proxy,
+      },
+    }
+  } else if (target.includes('/settings')) {
+    const body = JSON.parse(init.body || '{}')
+    boardState = {
+      ...boardState,
+      settings: { ...boardState.settings, ...(body.patch || {}) },
+    }
+    payload = { ok: true, state: boardState, autoUpdate: { nextRunAt: '' } }
   } else if (target.includes('/item')) {
     const body = JSON.parse(init.body || '{}')
     if (typeof itemResponse === 'function') payload = await itemResponse(body)
@@ -681,4 +701,56 @@ test('the row menu opens the editor with the prefilled connection', async () => 
     headers: [{ name: 'Authorization', hasValue: true }],
   })
   assert.deepEqual(editor.props.taken, [], 'no other member can collide')
+})
+
+test('the settings proxy card tests a draft and saves it through the API', async () => {
+  resetRuntime()
+  calls.length = 0
+  itemResponse = null
+  boardState = {
+    version: 4,
+    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxy: '' },
+    skills: {},
+    mcp: {},
+    sources: {},
+    groups: {},
+  }
+  runtime.render = render
+  render()
+  await sleep(30)
+
+  const settingsTab = byText(tree, 'Settings')[0]
+  assert.ok(settingsTab, 'settings tab rendered')
+  click(settingsTab, 'settings tab')
+  await sleep(30)
+  const input = findAll(
+    tree,
+    (node) =>
+      node.type === 'input' &&
+      node.props &&
+      String(node.props.placeholder || '').includes('socks5://'),
+  )[0]
+  assert.ok(input, 'proxy input rendered')
+
+  input.props.onChange({ target: { value: 'socks5://127.0.0.1:1080' } })
+  await sleep(20)
+
+  const testButton = byText(tree, 'Test connection')[0]
+  assert.ok(testButton, 'test connection button rendered')
+  click(testButton, 'test connection')
+  await sleep(40)
+  const testCall = calls.find((call) => call.target.includes('/proxy/test'))
+  assert.ok(testCall, 'POST /proxy/test fired')
+  assert.equal(JSON.parse(testCall.body).proxy, 'socks5://127.0.0.1:1080')
+  assert.ok(textOf(tree).includes('Connected (HTTP 200, 12 ms)'), 'probe result rendered')
+  assert.ok(textOf(tree).includes('Download proxy'), 'proxy card rendered')
+
+  const saveButton = byText(tree, 'Save proxy')[0]
+  assert.ok(saveButton, 'save proxy button rendered')
+  click(saveButton, 'save proxy')
+  await sleep(40)
+  const saveCall = calls.find((call) => call.method === 'POST' && call.target.endsWith('/settings'))
+  assert.ok(saveCall, 'POST /settings fired')
+  assert.equal(JSON.parse(saveCall.body).patch.proxy, 'socks5://127.0.0.1:1080')
+  assert.equal(boardState.settings.proxy, 'socks5://127.0.0.1:1080')
 })

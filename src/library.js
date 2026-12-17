@@ -36,6 +36,7 @@ import { promisify } from 'node:util'
 import { inflateRawSync } from 'node:zlib'
 
 import { dshHome, newId } from './store.js'
+import { parseProxyUrl, proxyFetch } from './proxy.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -75,11 +76,6 @@ const policy = {
   logger: null,
 }
 
-/** Cached `undici` proxy dispatcher; `undefined` until the first proxied fetch. */
-let proxyDispatcher
-/** Whether the dispatcher has been probed for the current proxy value. */
-let proxyProbed = false
-
 /**
  * Replace the download policy.
  *
@@ -96,13 +92,20 @@ export function configureLibrary({ downloadTimeoutMs, checkTimeoutMs, retryDelay
   if (Number.isFinite(downloadTimeoutMs) && downloadTimeoutMs > 0) policy.downloadTimeoutMs = Math.floor(downloadTimeoutMs)
   if (Number.isFinite(checkTimeoutMs) && checkTimeoutMs > 0) policy.checkTimeoutMs = Math.floor(checkTimeoutMs)
   if (Number.isFinite(retryDelayMs) && retryDelayMs >= 0) policy.retryDelayMs = Math.floor(retryDelayMs)
+  if (logger !== undefined) policy.logger = logger ?? null
   if (typeof proxy === 'string') {
-    const next = proxy.trim()
-    if (next !== policy.proxy) {
-      policy.proxy = next
-      proxyDispatcher = undefined
-      proxyProbed = false
+    const raw = proxy.trim()
+    let next = ''
+    let invalid = ''
+    if (raw.length > 0) {
+      try {
+        next = parseProxyUrl(raw)?.normalized ?? ''
+      } catch (error) {
+        invalid = error instanceof Error ? error.message : String(error)
+      }
     }
+    if (next !== policy.proxy) policy.proxy = next
+    if (invalid.length > 0) logLine('warn', `代理配置无效（${invalid}），已按直连处理`)
   }
   if (typeof mirrorPrefix === 'string') {
     const next = mirrorPrefix.trim()
@@ -110,7 +113,6 @@ export function configureLibrary({ downloadTimeoutMs, checkTimeoutMs, retryDelay
     // with the separator; an empty value means "no mirror".
     policy.mirrorPrefix = next.length === 0 ? '' : next.endsWith('/') ? next : `${next}/`
   }
-  if (logger !== undefined) policy.logger = logger ?? null
   return { ...policy }
 }
 
@@ -240,35 +242,10 @@ function createTrace() {
   }
 }
 
-/**
- * `fetch` dispatcher for the configured proxy.
- *
- * Node's `fetch` ignores `http_proxy`/`https_proxy`, so a proxy only reaches
- * HTTP downloads through an undici dispatcher. `undici` ships with the host but
- * is imported lazily: without it, git subprocesses still go through the proxy
- * and HTTP downloads go direct, with one warning.
- *
- * @returns {Promise<object|undefined>} dispatcher, or `undefined` for a direct fetch.
- */
-async function proxyDispatcherFor() {
-  if (policy.proxy.length === 0) return undefined
-  if (!proxyProbed) {
-    proxyProbed = true
-    try {
-      const { ProxyAgent } = await import('undici')
-      proxyDispatcher = new ProxyAgent(policy.proxy)
-    } catch {
-      proxyDispatcher = null
-      logLine('warn', '代理已配置，但当前环境没有 undici：HTTP 下载将直连，git 子进程仍走代理')
-    }
-  }
-  return proxyDispatcher ?? undefined
-}
-
-/** `dispatcher` fetch option for the configured proxy, or an empty object. */
-async function dispatcherOption() {
-  const dispatcher = await proxyDispatcherFor()
-  return dispatcher === undefined ? {} : { dispatcher }
+/** Fetch with the configured download proxy; direct fetch when unset. */
+function policyFetch(url, options) {
+  if (policy.proxy.length === 0) return fetch(url, options)
+  return proxyFetch(url, { ...options, proxy: policy.proxy })
 }
 
 /**
@@ -898,12 +875,10 @@ function providerHeaders(provider, token) {
 
 /** Download one archive with the download timeout. */
 async function fetchBuffer(url, headers) {
-  const dispatcher = await proxyDispatcherFor()
-  const response = await fetch(url, {
+  const response = await policyFetch(url, {
     headers,
     redirect: 'follow',
     signal: AbortSignal.timeout(policy.downloadTimeoutMs),
-    ...(dispatcher === undefined ? {} : { dispatcher }),
   })
   if (!response.ok) {
     const hint = response.status === 404 ? '（仓库或分支不存在，或私有仓库缺少 token）' : ''
@@ -929,11 +904,9 @@ function isArchiveBlocked(error) {
 
 /** Fetch one GitLab API document as JSON, on the check timeout. */
 async function gitlabJson(repo, path, token) {
-  const dispatcher = await proxyDispatcherFor()
-  const response = await fetch(`${repo.apiBase}${path}`, {
+  const response = await policyFetch(`${repo.apiBase}${path}`, {
     headers: providerHeaders(repo.provider, token),
     signal: AbortSignal.timeout(policy.checkTimeoutMs),
-    ...(dispatcher === undefined ? {} : { dispatcher }),
   })
   if (!response.ok) {
     const hint = response.status === 404 ? '（仓库或分支不存在，或私有仓库缺少 token）' : ''
@@ -983,13 +956,11 @@ async function readTreeViaApi(repo, branch, token) {
     for (;;) {
       const path = queue.shift()
       if (path === undefined) return
-      const dispatcher = await proxyDispatcherFor()
-      const response = await fetch(
+      const response = await policyFetch(
         `${repo.apiBase}/projects/${project}/repository/files/${encodeURIComponent(path)}/raw?ref=${encodeURIComponent(branch)}`,
         {
           headers: providerHeaders(repo.provider, token),
           signal: AbortSignal.timeout(policy.downloadTimeoutMs),
-          ...(dispatcher === undefined ? {} : { dispatcher }),
         },
       )
       if (!response.ok) {
@@ -1036,10 +1007,9 @@ async function resolveRemoteSha({ repo, branch, token }) {
   const headers = repo.provider === 'github'
     ? { ...providerHeaders(repo.provider, token), accept: 'application/vnd.github+json' }
     : providerHeaders(repo.provider, token)
-  const response = await fetch(viaMirror(url), {
+  const response = await policyFetch(viaMirror(url), {
     headers,
     signal: AbortSignal.timeout(policy.checkTimeoutMs),
-    ...(await dispatcherOption()),
   })
   if (!response.ok) {
     const hint = response.status === 404 ? '（仓库或分支不存在，或私有仓库缺少 token）' : ''
@@ -1165,10 +1135,13 @@ function cloneUrlOf(repo) {
  */
 function gitEnv(token) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
+  const proxyKeys = ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']
   if (policy.proxy.length > 0) {
-    for (const key of ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) {
-      env[key] = policy.proxy
-    }
+    for (const key of proxyKeys) env[key] = policy.proxy
+  } else {
+    // The panel's proxy is scoped to this plugin: an empty field means direct,
+    // even when the host process carries an ambient proxy environment.
+    for (const key of proxyKeys) delete env[key]
   }
   if (typeof token === 'string' && token.length > 0) {
     env.GIT_CONFIG_COUNT = '1'

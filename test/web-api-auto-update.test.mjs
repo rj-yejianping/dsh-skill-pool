@@ -317,3 +317,60 @@ test('auto-pull installs the moved tree and records the run', async (t) => {
     await rm(fixtureRoot, { recursive: true, force: true })
   }
 })
+
+test('the settings route saves a normalized proxy and rejects unusable input', async () => {
+  const api = await apiHarness()
+  try {
+    const saved = await api.call('POST', '/settings', { patch: { proxy: 'socks5://127.0.0.1:1080' } })
+    assert.equal(saved.status, 200, JSON.stringify(saved.payload))
+    assert.equal(saved.payload.state.settings.proxy, 'socks5://127.0.0.1:1080')
+
+    const envStyle = await api.call('POST', '/settings', {
+      patch: { proxy: 'HTTPS_PROXY=http://user:pass@proxy.local:8080' },
+    })
+    assert.equal(envStyle.status, 200, JSON.stringify(envStyle.payload))
+    assert.equal(envStyle.payload.state.settings.proxy, 'http://user:pass@proxy.local:8080')
+
+    const overview = await api.call('GET', '')
+    assert.equal(overview.status, 200)
+    assert.equal(overview.payload.state.settings.proxy, 'http://user:pass@proxy.local:8080')
+
+    const bad = await api.call('POST', '/settings', { patch: { proxy: 'ftp://proxy.local:21' } })
+    assert.equal(bad.status, 400)
+    assert.equal(bad.payload.ok, false)
+    assert.equal(bad.payload.error.code, 'resource-pool/bad-settings')
+    assert.match(bad.payload.error.message, /只支持/)
+
+    const persisted = await api.store.read({ fresh: true })
+    assert.equal(persisted.settings.proxy, 'http://user:pass@proxy.local:8080')
+
+    const cleared = await api.call('POST', '/settings', { patch: { proxy: '' } })
+    assert.equal(cleared.status, 200)
+    assert.equal(cleared.payload.state.settings.proxy, '')
+  } finally {
+    await api.dispose()
+  }
+})
+
+test('the proxy test route validates input and reports an unreachable proxy without failing the request', async () => {
+  const api = await apiHarness()
+  try {
+    const bad = await api.call('POST', '/proxy/test', { proxy: 'ftp://proxy.local:21' })
+    assert.equal(bad.status, 400)
+    assert.equal(bad.payload.ok, false)
+    assert.equal(bad.payload.error.code, 'resource-pool/bad-proxy')
+
+    const empty = await api.call('POST', '/proxy/test', { proxy: '' })
+    assert.equal(empty.status, 400)
+    assert.equal(empty.payload.error.code, 'resource-pool/bad-proxy')
+
+    const unreachable = await api.call('POST', '/proxy/test', { proxy: 'http://127.0.0.1:1' })
+    assert.equal(unreachable.status, 200, JSON.stringify(unreachable.payload))
+    assert.equal(unreachable.payload.ok, true)
+    assert.equal(unreachable.payload.result.reachable, false)
+    assert.equal(unreachable.payload.result.status, 0)
+    assert.ok(unreachable.payload.result.error.length > 0)
+  } finally {
+    await api.dispose()
+  }
+})

@@ -66,6 +66,7 @@ import {
 } from './uploads.js'
 import {
   checkGitSource,
+  configureLibrary,
   installFromFiles,
   installFromGit,
   installFromZip,
@@ -75,6 +76,7 @@ import {
   updateGitSource,
   updateGitSources,
 } from './library.js'
+import { parseProxyUrl, testProxyConnection, validateProxyUrl } from './proxy.js'
 
 /** Route prefix below the origin root. */
 export const ROUTE_PREFIX = '/dsh-skill-pool'
@@ -270,6 +272,7 @@ export function publicState(state) {
  * @param {object} options.ctx - plugin context.
  * @param {object} options.store - state store.
  * @param {object} options.meta - static metadata returned to the panel.
+ * @param {string} [options.fallbackProxy] - profile-level proxy used when the panel setting is empty.
  * @param {() => Promise<void>} [options.onChanged] - called after a committed mutation.
  * @param {{ debug?: Function, warn?: Function, info?: Function }} [options.logger] - logger.
  * @param {{ timeoutMs?: number, intervalMs?: number, settleMs?: number }} [options.mountProbe] -
@@ -285,6 +288,7 @@ export function registerWebApi({
   ctx,
   store,
   meta,
+  fallbackProxy = '',
   onChanged,
   logger,
   mountProbe,
@@ -304,13 +308,30 @@ export function registerWebApi({
   // The panel button gets a bounded deadline; tests shrink it to prove the abort.
   const describeTimeout = Number.isFinite(describeTimeoutMs) && describeTimeoutMs > 0 ? describeTimeoutMs : DESCRIBE_TIMEOUT_MS
 
+  const configuredProxy = typeof fallbackProxy === 'string' ? fallbackProxy.trim() : ''
+
+  /**
+   * Apply the effective download proxy from one document: the panel setting
+   * wins, the profile-level `proxy` config is the fallback. Called whenever a
+   * document is read or written so a save takes effect without a restart.
+   */
+  const applyProxyForState = (state) => {
+    const fromPanel = typeof state?.settings?.proxy === 'string' ? state.settings.proxy.trim() : ''
+    configureLibrary({ proxy: fromPanel.length > 0 ? fromPanel : configuredProxy })
+  }
+
   // Always read the file for the panel: a cached document would hide an
   // external edit (including corruption) until the process restarted.
-  const readState = () => store.read({ fresh: true })
+  const readState = async () => {
+    const state = await store.read({ fresh: true })
+    applyProxyForState(state)
+    return state
+  }
   const skillsRoot = () => librarySkillsRoot()
 
   /** Committed mutation response: file is already on disk, re-apply, then answer. */
   const committed = async (state, extra = {}) => {
+    applyProxyForState(state)
     let warning
     try {
       const result = await onChanged?.()
@@ -857,6 +878,16 @@ export function registerWebApi({
           'resource-pool/bad-settings',
           `autoUpdateIntervalHours 必须是 ${AUTO_UPDATE_INTERVAL_MIN_HOURS}–${AUTO_UPDATE_INTERVAL_MAX_HOURS} 之间的数字`,
         )
+      }
+    }
+    if (patch.proxy !== undefined) {
+      if (typeof patch.proxy !== 'string') {
+        return failure('resource-pool/bad-settings', 'proxy 必须是字符串')
+      }
+      try {
+        patch.proxy = parseProxyUrl(patch.proxy)?.normalized ?? ''
+      } catch (error) {
+        return failure('resource-pool/bad-settings', error instanceof Error ? error.message : String(error), 400)
       }
     }
     try {
@@ -2083,6 +2114,25 @@ export function registerWebApi({
     }
   }
 
+  /** POST /dsh-skill-pool/proxy/test — probe GitHub through one proxy. */
+  const proxyTestRoute = async (request) => {
+    const body = await readBody(request)
+    let candidate = typeof body.proxy === 'string' ? body.proxy : undefined
+    if (candidate === undefined) {
+      const state = await readState()
+      const saved = typeof state.settings?.proxy === 'string' ? state.settings.proxy.trim() : ''
+      candidate = saved.length > 0 ? saved : configuredProxy
+    }
+    let parsed
+    try {
+      parsed = validateProxyUrl(candidate)
+    } catch (error) {
+      return failure('resource-pool/bad-proxy', error instanceof Error ? error.message : String(error), 400)
+    }
+    const result = await testProxyConnection({ proxy: parsed.normalized })
+    return json({ ok: true, result: { ...result, proxy: parsed.display } })
+  }
+
   /**
    * Turn a fail-closed state read into an explicit 500 for the panel instead of
    * letting it fall through as a generic internal error. Reads never write.
@@ -2104,6 +2154,7 @@ export function registerWebApi({
     ['/item', ['POST'], guarded(itemRoute)],
     ['/item/remove', ['POST'], guarded(itemRemoveRoute)],
     ['/settings', ['POST'], guarded(settingsRoute)],
+    ['/proxy/test', ['POST'], guarded(proxyTestRoute)],
     ['/group', ['POST'], guarded(groupRoute)],
     ['/resolve', ['GET'], guarded(resolveRoute)],
     ['/skill/upload', ['POST'], guarded(skillUploadRoute)],
