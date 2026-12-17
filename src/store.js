@@ -39,7 +39,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { homedir } from 'node:os'
 import { groupKeyOfSource } from './rules.js'
-import { cleanProxyUrl } from './proxy.js'
+import { cleanProxyDomains, cleanProxyUrl, parseProxyDomains } from './proxy.js'
 
 /** Current document version. */
 export const STATE_VERSION = 4
@@ -176,7 +176,8 @@ function normalizeSettingsSection(raw) {
       : 'daily',
     autoUpdateTime: normalizeTimeOfDay(source.autoUpdateTime),
     autoUpdateIntervalHours: normalizeIntervalHours(source.autoUpdateIntervalHours),
-    proxy: cleanProxyUrl(source.proxy),
+    proxyUrl: cleanProxyUrl(source.proxyUrl),
+    proxyDomains: cleanProxyDomains(source.proxyDomains),
   }
   const lastRun = normalizeAutoUpdateRun(source.autoUpdateLastRun)
   if (lastRun !== undefined) settings.autoUpdateLastRun = lastRun
@@ -1096,10 +1097,20 @@ function validateSettings(raw, { requireAll }) {
     }
   }
   if (raw.autoUpdateLastRun !== undefined) validateAutoUpdateRun(raw.autoUpdateLastRun, 'settings.autoUpdateLastRun')
-  if (raw.proxy !== undefined) {
-    optionalStringField(raw.proxy, 'settings.proxy', 512)
-    if (typeof raw.proxy === 'string' && raw.proxy.trim().length > 0 && cleanProxyUrl(raw.proxy).length === 0) {
-      invalidDocument('settings.proxy is not a valid proxy URL')
+  if (raw.proxyUrl !== undefined) {
+    optionalStringField(raw.proxyUrl, 'settings.proxyUrl', 512)
+    if (typeof raw.proxyUrl === 'string' && raw.proxyUrl.trim().length > 0 && cleanProxyUrl(raw.proxyUrl).length === 0) {
+      invalidDocument('settings.proxyUrl is not a valid proxy URL')
+    }
+  }
+  if (raw.proxyDomains !== undefined) {
+    optionalStringField(raw.proxyDomains, 'settings.proxyDomains', 8192)
+    if (typeof raw.proxyDomains === 'string') {
+      try {
+        parseProxyDomains(raw.proxyDomains)
+      } catch (error) {
+        invalidDocument(`settings.proxyDomains is invalid: ${error instanceof Error ? error.message : String(error)}`)
+      }
     }
   }
 }
@@ -1381,8 +1392,11 @@ export function applySettingsPatch(state, patch) {
   if (typeof provided.autoUpdateIntervalHours === 'number' && Number.isFinite(provided.autoUpdateIntervalHours)) {
     merged.autoUpdateIntervalHours = normalizeIntervalHours(provided.autoUpdateIntervalHours)
   }
-  if (typeof provided.proxy === 'string') {
-    merged.proxy = cleanProxyUrl(provided.proxy)
+  if (typeof provided.proxyUrl === 'string') {
+    merged.proxyUrl = cleanProxyUrl(provided.proxyUrl)
+  }
+  if (typeof provided.proxyDomains === 'string' || Array.isArray(provided.proxyDomains)) {
+    merged.proxyDomains = cleanProxyDomains(provided.proxyDomains)
   }
   return normalizeState({ ...state, settings: merged })
 }

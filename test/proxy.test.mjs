@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer as createHttpServer } from 'node:http'
 import { connect as netConnect, createServer as createTcpServer } from 'node:net'
@@ -19,15 +19,21 @@ import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
+  cleanProxyDomains,
   cleanProxyUrl,
+  formatProxyDomains,
+  parseProxyDomains,
   parseProxyUrl,
+  proxyDomainForHost,
   proxyFetch,
+  shouldProxyHost,
   testProxyConnection,
   validateProxyUrl,
 } from '../src/proxy.js'
 import { checkGitSource, configureLibrary } from '../src/library.js'
 
 const proxyModuleUrl = pathToFileURL(fileURLToPath(new URL('../src/proxy.js', import.meta.url))).href
+const libraryModuleUrl = pathToFileURL(fileURLToPath(new URL('../src/library.js', import.meta.url))).href
 
 /** Start a loopback HTTP origin with the given handler. */
 async function startHttpTarget(handler) {
@@ -261,6 +267,41 @@ test('cleanProxyUrl degrades invalid stored values to direct', () => {
   assert.throws(() => validateProxyUrl(''), /请填写代理地址/)
 })
 
+test('parseProxyDomains accepts exact hosts and leading wildcards, dropping blanks and duplicates', () => {
+  assert.deepEqual(parseProxyDomains(''), [])
+  assert.deepEqual(parseProxyDomains('\n  \n'), [])
+  assert.deepEqual(parseProxyDomains('GitHub.com\n*.GitHub.com\n\ngithub.com\n'), [
+    'github.com',
+    '*.github.com',
+  ])
+  assert.equal(formatProxyDomains(' GitHub.com \n *.GitHub.com \n'), 'github.com\n*.github.com')
+  assert.equal(cleanProxyDomains('github.com'), 'github.com')
+  assert.equal(cleanProxyDomains('https://github.com'), '')
+  assert.equal(cleanProxyDomains('github.com:443'), '')
+  assert.equal(cleanProxyDomains('github.com/path'), '')
+  assert.throws(() => parseProxyDomains('github.com:443'), /不要带协议、端口或路径/)
+  assert.throws(() => parseProxyDomains('https://github.com'), /不要带协议、端口或路径/)
+  assert.throws(() => parseProxyDomains('github.com/path'), /不要带协议、端口或路径/)
+  assert.throws(() => parseProxyDomains('git*ub.com'), /通配符只能写成/)
+  assert.throws(() => parseProxyDomains('*.'), /通配符后面缺少域名/)
+  assert.throws(() => parseProxyDomains('bad_host.com'), /域名格式无效/)
+})
+
+test('proxyDomainForHost implements exact matches, arbitrary-depth wildcards and longest suffix', () => {
+  assert.equal(proxyDomainForHost('github.com', 'github.com'), 'github.com')
+  assert.equal(proxyDomainForHost('api.github.com', 'github.com'), null)
+  assert.equal(proxyDomainForHost('api.github.com', '*.github.com'), '*.github.com')
+  assert.equal(proxyDomainForHost('a.b.github.com', '*.github.com'), '*.github.com')
+  assert.equal(proxyDomainForHost('github.com', '*.github.com'), null)
+  assert.equal(proxyDomainForHost('GITHUB.COM', 'github.com'), 'github.com')
+  assert.equal(proxyDomainForHost('api.github.com', '*.com\n*.github.com'), '*.github.com')
+  assert.equal(proxyDomainForHost('api.github.com', 'api.github.com\n*.github.com'), 'api.github.com')
+  assert.equal(shouldProxyHost('github.com', 'github.com\n*.github.com'), true)
+  assert.equal(shouldProxyHost('example.com', 'github.com\n*.github.com'), false)
+  assert.equal(shouldProxyHost('github.com', ''), false)
+  assert.equal(shouldProxyHost('github.com', []), false)
+})
+
 test('proxyFetch tunnels HTTP through an HTTP CONNECT proxy (with Basic auth and redirects)', async () => {
   const target = await startHttpTarget((request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1')
@@ -418,7 +459,7 @@ test('proxyFetch verifies HTTPS through a CONNECT proxy with a trusted CA', asyn
   }
 })
 
-test('configureLibrary routes GitLab API checks through the proxy and clearing it restores direct access', async () => {
+test('configureLibrary routes only matched hosts through the proxy and keeps redirects on the chosen path', async () => {
   const target = await startHttpTarget((request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1')
     if (url.pathname.endsWith('/repository/commits/main')) {
@@ -438,20 +479,126 @@ test('configureLibrary routes GitLab API checks through the proxy and clearing i
     sha: '',
   }
   try {
-    configureLibrary({ proxy: proxy.url })
+    configureLibrary({ proxyUrl: proxy.url, proxyDomains: '127.0.0.1' })
     const viaProxy = await checkGitSource({ source })
     assert.equal(viaProxy.remote, 'proxied-sha-123')
     assert.equal(viaProxy.status, 'update-available')
     const proxiedRequests = proxy.requests()
     assert.ok(proxiedRequests >= 1, 'the API check went through the proxy')
 
-    configureLibrary({ proxy: '' })
+    configureLibrary({ proxyUrl: proxy.url, proxyDomains: 'api.github.com' })
     const direct = await checkGitSource({ source })
     assert.equal(direct.remote, 'proxied-sha-123')
-    assert.equal(proxy.requests(), proxiedRequests, 'direct mode bypasses the proxy')
+    assert.equal(proxy.requests(), proxiedRequests, 'an unmatched host stays direct')
+
+    configureLibrary({ proxyUrl: '', proxyDomains: '127.0.0.1' })
+    await checkGitSource({ source })
+    assert.equal(proxy.requests(), proxiedRequests, 'an empty proxy URL stays direct')
+
+    configureLibrary({ proxyUrl: proxy.url, proxyDomains: '' })
+    await checkGitSource({ source })
+    assert.equal(proxy.requests(), proxiedRequests, 'an empty domain list stays direct')
   } finally {
-    configureLibrary({ proxy: '' })
+    configureLibrary({ proxyUrl: '', proxyDomains: '' })
     await proxy.close()
     await target.close()
+  }
+})
+
+test('a redirect to an unmatched host keeps using the proxy selected by the initial host', async () => {
+  const redirectTargetServer = createHttpServer((request, response) => {
+    if (request.url === '/commit') {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ id: 'redirected-sha-456' }))
+      return
+    }
+    response.writeHead(404)
+    response.end('missing')
+  })
+  await new Promise((resolve) => redirectTargetServer.listen(0, '0.0.0.0', resolve))
+  const redirectHost = `127.0.0.2:${redirectTargetServer.address().port}`
+  const target = await startHttpTarget((request, response) => {
+    if (request.url.endsWith('/repository/commits/main')) {
+      response.writeHead(302, { location: `http://${redirectHost}/commit` })
+      response.end()
+      return
+    }
+    response.writeHead(404)
+    response.end('missing')
+  })
+  const proxy = await startConnectProxy()
+  try {
+    configureLibrary({ proxyUrl: proxy.url, proxyDomains: '127.0.0.1' })
+    const result = await checkGitSource({
+      source: { id: 'src_redirect', kind: 'git', url: `${target.url}/group/project`, branch: 'main', sha: '' },
+    })
+    assert.equal(result.remote, 'redirected-sha-456')
+    assert.ok(proxy.requests() >= 2, 'both the initial request and the redirect tunnel through the proxy')
+  } finally {
+    configureLibrary({ proxyUrl: '', proxyDomains: '' })
+    await proxy.close()
+    await target.close()
+    await new Promise((resolve) => redirectTargetServer.close(resolve))
+  }
+})
+
+test('git subprocesses receive the proxy only for matched hosts and clear ambient proxy variables otherwise', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'skill-pool-git-proxy-'))
+  const fakeGit = join(dir, 'fake-git')
+  const envOut = join(dir, 'env.txt')
+  writeFileSync(
+    fakeGit,
+    `#!/bin/sh
+if [ "$1" = "ls-remote" ]; then
+  env > "$ENV_OUT"
+  echo "0123456789abcdef0123456789abcdef01234567 refs/heads/main"
+  exit 0
+fi
+exit 1
+`,
+    { mode: 0o755 },
+  )
+  const script = `
+import { readFileSync } from 'node:fs'
+import { configureLibrary, remoteShaViaGit } from ${JSON.stringify(libraryModuleUrl)}
+const repo = { provider: 'github', host: 'github.com', origin: 'https://github.com', project: 'owner/repo', apiBase: 'https://api.github.com' }
+const readEnv = () => {
+  const out = {}
+  for (const line of readFileSync(process.env.ENV_OUT, 'utf8').split('\\n')) {
+    const index = line.indexOf('=')
+    if (index > 0) out[line.slice(0, index)] = line.slice(index + 1)
+  }
+  return out
+}
+configureLibrary({ proxyUrl: 'http://proxy.local:8080', proxyDomains: 'github.com' })
+await remoteShaViaGit({ repo, branch: 'main' })
+const matched = readEnv()
+configureLibrary({ proxyUrl: 'http://proxy.local:8080', proxyDomains: 'gitlab.com' })
+await remoteShaViaGit({ repo, branch: 'main' })
+const unmatched = readEnv()
+console.log(JSON.stringify({ matched, unmatched }))
+`
+  try {
+    const raw = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      env: {
+        ...process.env,
+        DSH_SKILL_POOL_GIT: fakeGit,
+        ENV_OUT: envOut,
+        HTTP_PROXY: 'http://ambient.invalid:9',
+        HTTPS_PROXY: 'http://ambient.invalid:9',
+        ALL_PROXY: 'http://ambient.invalid:9',
+      },
+      encoding: 'utf8',
+    })
+    const lines = raw.trim().split('\n')
+    const result = JSON.parse(lines[lines.length - 1])
+    assert.equal(result.matched.http_proxy, 'http://proxy.local:8080')
+    assert.equal(result.matched.HTTPS_PROXY, 'http://proxy.local:8080')
+    assert.equal(result.unmatched.http_proxy, undefined)
+    assert.equal(result.unmatched.https_proxy, undefined)
+    assert.equal(result.unmatched.HTTPS_PROXY, undefined)
+    assert.equal(result.unmatched.all_proxy, undefined)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

@@ -36,7 +36,7 @@ import { promisify } from 'node:util'
 import { inflateRawSync } from 'node:zlib'
 
 import { dshHome, newId } from './store.js'
-import { parseProxyUrl, proxyFetch } from './proxy.js'
+import { parseProxyDomains, parseProxyUrl, proxyFetch, shouldProxyHost } from './proxy.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -71,8 +71,8 @@ const policy = {
   downloadTimeoutMs: DEFAULT_DOWNLOAD_TIMEOUT_MS,
   checkTimeoutMs: DEFAULT_CHECK_TIMEOUT_MS,
   retryDelayMs: DEFAULT_RETRY_DELAY_MS,
-  proxy: '',
-  mirrorPrefix: '',
+  proxyUrl: '',
+  proxyDomains: [],
   logger: null,
 }
 
@@ -83,18 +83,25 @@ const policy = {
  * @param {number} [settings.downloadTimeoutMs] - download timeout in ms.
  * @param {number} [settings.checkTimeoutMs] - check timeout in ms.
  * @param {number} [settings.retryDelayMs] - delay before the sparse retry, in ms.
- * @param {string} [settings.proxy] - proxy URL used by git and HTTP downloads.
- * @param {string} [settings.mirrorPrefix] - prefix prepended to GitHub URLs.
+ * @param {string} [settings.proxyUrl] - shared proxy URL for downloads.
+ * @param {string|string[]} [settings.proxyDomains] - hosts/wildcards that use the proxy.
  * @param {object} [settings.logger] - host logger (`warn`/`info`/`debug`).
  * @returns {object} the policy now in effect (without the logger).
  */
-export function configureLibrary({ downloadTimeoutMs, checkTimeoutMs, retryDelayMs, proxy, mirrorPrefix, logger } = {}) {
+export function configureLibrary({
+  downloadTimeoutMs,
+  checkTimeoutMs,
+  retryDelayMs,
+  proxyUrl,
+  proxyDomains,
+  logger,
+} = {}) {
   if (Number.isFinite(downloadTimeoutMs) && downloadTimeoutMs > 0) policy.downloadTimeoutMs = Math.floor(downloadTimeoutMs)
   if (Number.isFinite(checkTimeoutMs) && checkTimeoutMs > 0) policy.checkTimeoutMs = Math.floor(checkTimeoutMs)
   if (Number.isFinite(retryDelayMs) && retryDelayMs >= 0) policy.retryDelayMs = Math.floor(retryDelayMs)
   if (logger !== undefined) policy.logger = logger ?? null
-  if (typeof proxy === 'string') {
-    const raw = proxy.trim()
+  if (typeof proxyUrl === 'string') {
+    const raw = proxyUrl.trim()
     let next = ''
     let invalid = ''
     if (raw.length > 0) {
@@ -104,14 +111,16 @@ export function configureLibrary({ downloadTimeoutMs, checkTimeoutMs, retryDelay
         invalid = error instanceof Error ? error.message : String(error)
       }
     }
-    if (next !== policy.proxy) policy.proxy = next
-    if (invalid.length > 0) logLine('warn', `代理配置无效（${invalid}），已按直连处理`)
+    if (next !== policy.proxyUrl) policy.proxyUrl = next
+    if (invalid.length > 0) logLine('warn', `代理地址无效（${invalid}），已按直连处理`)
   }
-  if (typeof mirrorPrefix === 'string') {
-    const next = mirrorPrefix.trim()
-    // A ghproxy-style prefix is concatenated with an absolute URL, so it must end
-    // with the separator; an empty value means "no mirror".
-    policy.mirrorPrefix = next.length === 0 ? '' : next.endsWith('/') ? next : `${next}/`
+  if (proxyDomains !== undefined) {
+    try {
+      policy.proxyDomains = parseProxyDomains(proxyDomains)
+    } catch (error) {
+      policy.proxyDomains = []
+      logLine('warn', `代理域名列表无效（${error instanceof Error ? error.message : String(error)}），已按直连处理`)
+    }
   }
   return { ...policy }
 }
@@ -152,11 +161,6 @@ function tailLines(detail, lines = 3) {
 /** Milliseconds as seconds with one decimal, for a stage summary. */
 function seconds(ms) {
   return `${(ms / 1000).toFixed(1)}s`
-}
-
-/** Prefix one URL with the configured mirror, when there is one. */
-function viaMirror(url) {
-  return policy.mirrorPrefix.length > 0 ? `${policy.mirrorPrefix}${url}` : url
 }
 
 /** Wait for a delay in ms. */
@@ -244,8 +248,17 @@ function createTrace() {
 
 /** Fetch with the configured download proxy; direct fetch when unset. */
 function policyFetch(url, options) {
-  if (policy.proxy.length === 0) return fetch(url, options)
-  return proxyFetch(url, { ...options, proxy: policy.proxy })
+  if (policy.proxyUrl.length === 0 || policy.proxyDomains.length === 0) return fetch(url, options)
+  let hostname
+  try {
+    hostname = new URL(String(url)).hostname
+  } catch {
+    return fetch(url, options)
+  }
+  // The decision is made from the initial request hostname; proxyFetch keeps
+  // the same proxy for any redirects that follow.
+  if (!shouldProxyHost(hostname, policy.proxyDomains)) return fetch(url, options)
+  return proxyFetch(url, { ...options, proxy: policy.proxyUrl })
 }
 
 /**
@@ -850,9 +863,9 @@ function archiveUrlOf(repo, branch) {
     const remote = /^https?:/i.test(repo.origin) && repo.host === 'github.com'
       ? `https://codeload.github.com/${repo.project}/tar.gz/refs/heads/${encodeURIComponent(branch)}`
       : `${repo.origin}/${repo.project}/archive/refs/heads/${encodeURIComponent(branch)}.tar.gz`
-    return viaMirror(remote)
+    return remote
   }
-  return viaMirror(`${repo.apiBase}/projects/${encodeURIComponent(repo.project)}/repository/archive.tar.gz?sha=${encodeURIComponent(branch)}`)
+  return `${repo.apiBase}/projects/${encodeURIComponent(repo.project)}/repository/archive.tar.gz?sha=${encodeURIComponent(branch)}`
 }
 
 /**
@@ -1007,7 +1020,7 @@ async function resolveRemoteSha({ repo, branch, token }) {
   const headers = repo.provider === 'github'
     ? { ...providerHeaders(repo.provider, token), accept: 'application/vnd.github+json' }
     : providerHeaders(repo.provider, token)
-  const response = await policyFetch(viaMirror(url), {
+  const response = await policyFetch(url, {
     headers,
     signal: AbortSignal.timeout(policy.checkTimeoutMs),
   })
@@ -1038,7 +1051,7 @@ export async function remoteShaViaGit({ repo, branch, token = '' } = {}) {
   if (typeof repo !== 'object' || repo === null) throw new Error('缺少仓库信息')
   if (typeof branch !== 'string' || branch.length === 0) throw new Error('缺少分支名')
   const out = await runGit(['ls-remote', cloneUrlOf(repo), `refs/heads/${branch}`], {
-    env: gitEnv(token),
+    env: gitEnv(token, repo.host),
     timeoutMs: policy.checkTimeoutMs,
   })
   const line = out
@@ -1123,24 +1136,31 @@ async function runGit(args, { cwd, env, timeoutMs } = {}) {
  * @returns {string} https clone URL.
  */
 function cloneUrlOf(repo) {
-  return viaMirror(`${repo.origin}/${repo.project}.git`)
+  return `${repo.origin}/${repo.project}.git`
 }
 
 /**
  * Environment for one git command: no interactive credential prompt, the token
  * handed over through `GIT_CONFIG_*` instead of argv, and the proxy the operator
- * configured (git reads these, `fetch` does not).
+ * configured for this target host (git reads these, `fetch` does not).
  * @param {string} token - access token.
+ * @param {string} [host] - target repository hostname.
  * @returns {NodeJS.ProcessEnv} child environment.
  */
-function gitEnv(token) {
+function gitEnv(token, host = '') {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' }
   const proxyKeys = ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']
-  if (policy.proxy.length > 0) {
-    for (const key of proxyKeys) env[key] = policy.proxy
+  const useProxy =
+    policy.proxyUrl.length > 0 &&
+    policy.proxyDomains.length > 0 &&
+    host.length > 0 &&
+    shouldProxyHost(host, policy.proxyDomains)
+  if (useProxy) {
+    for (const key of proxyKeys) env[key] = policy.proxyUrl
   } else {
-    // The panel's proxy is scoped to this plugin: an empty field means direct,
-    // even when the host process carries an ambient proxy environment.
+    // The proxy is scoped to this plugin and only to matched hostnames: every
+    // other git command stays direct even when the host carries an ambient
+    // proxy environment.
     for (const key of proxyKeys) delete env[key]
   }
   if (typeof token === 'string' && token.length > 0) {
@@ -1217,7 +1237,7 @@ export async function sparseCloneRepo({ repo, branch, subdir = '', subdirs, toke
   let missing = []
   const cloneDir = join(workDir, 'clone')
   const extractDir = join(workDir, 'tree')
-  const env = gitEnv(token)
+  const env = gitEnv(token, repo.host)
   // A stalled transfer must fail fast instead of burning the whole download
   // timeout; the floor is low enough that a throttled-but-moving link survives.
   const args = [
@@ -1266,7 +1286,7 @@ export async function fullCloneRepo({ repo, branch, token = '', workDir, subdirs
   if (typeof branch !== 'string' || branch.length === 0) throw new Error('缺少分支名')
   const cloneDir = join(workDir, 'clone')
   const extractDir = join(workDir, 'tree')
-  const env = gitEnv(token)
+  const env = gitEnv(token, repo.host)
   await runGit(
     [
       '-c', `http.lowSpeedLimit=${LOW_SPEED_LIMIT}`,

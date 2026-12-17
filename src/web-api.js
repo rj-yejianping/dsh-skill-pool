@@ -76,7 +76,7 @@ import {
   updateGitSource,
   updateGitSources,
 } from './library.js'
-import { parseProxyUrl, testProxyConnection, validateProxyUrl } from './proxy.js'
+import { parseProxyDomains, parseProxyUrl, testProxyConnection, validateProxyUrl } from './proxy.js'
 
 /** Route prefix below the origin root. */
 export const ROUTE_PREFIX = '/dsh-skill-pool'
@@ -272,7 +272,6 @@ export function publicState(state) {
  * @param {object} options.ctx - plugin context.
  * @param {object} options.store - state store.
  * @param {object} options.meta - static metadata returned to the panel.
- * @param {string} [options.fallbackProxy] - profile-level proxy used when the panel setting is empty.
  * @param {() => Promise<void>} [options.onChanged] - called after a committed mutation.
  * @param {{ debug?: Function, warn?: Function, info?: Function }} [options.logger] - logger.
  * @param {{ timeoutMs?: number, intervalMs?: number, settleMs?: number }} [options.mountProbe] -
@@ -288,7 +287,6 @@ export function registerWebApi({
   ctx,
   store,
   meta,
-  fallbackProxy = '',
   onChanged,
   logger,
   mountProbe,
@@ -308,16 +306,17 @@ export function registerWebApi({
   // The panel button gets a bounded deadline; tests shrink it to prove the abort.
   const describeTimeout = Number.isFinite(describeTimeoutMs) && describeTimeoutMs > 0 ? describeTimeoutMs : DESCRIBE_TIMEOUT_MS
 
-  const configuredProxy = typeof fallbackProxy === 'string' ? fallbackProxy.trim() : ''
-
   /**
-   * Apply the effective download proxy from one document: the panel setting
-   * wins, the profile-level `proxy` config is the fallback. Called whenever a
-   * document is read or written so a save takes effect without a restart.
+   * Apply the effective download proxy policy from one document. Called
+   * whenever a document is read or written so a save takes effect without a
+   * restart.
    */
   const applyProxyForState = (state) => {
-    const fromPanel = typeof state?.settings?.proxy === 'string' ? state.settings.proxy.trim() : ''
-    configureLibrary({ proxy: fromPanel.length > 0 ? fromPanel : configuredProxy })
+    const settings = state?.settings ?? {}
+    configureLibrary({
+      proxyUrl: typeof settings.proxyUrl === 'string' ? settings.proxyUrl : '',
+      proxyDomains: typeof settings.proxyDomains === 'string' ? settings.proxyDomains : '',
+    })
   }
 
   // Always read the file for the panel: a cached document would hide an
@@ -880,12 +879,22 @@ export function registerWebApi({
         )
       }
     }
-    if (patch.proxy !== undefined) {
-      if (typeof patch.proxy !== 'string') {
-        return failure('resource-pool/bad-settings', 'proxy 必须是字符串')
+    if (patch.proxyUrl !== undefined) {
+      if (typeof patch.proxyUrl !== 'string') {
+        return failure('resource-pool/bad-settings', 'proxyUrl 必须是字符串')
       }
       try {
-        patch.proxy = parseProxyUrl(patch.proxy)?.normalized ?? ''
+        patch.proxyUrl = parseProxyUrl(patch.proxyUrl)?.normalized ?? ''
+      } catch (error) {
+        return failure('resource-pool/bad-settings', error instanceof Error ? error.message : String(error), 400)
+      }
+    }
+    if (patch.proxyDomains !== undefined) {
+      if (typeof patch.proxyDomains !== 'string' && !Array.isArray(patch.proxyDomains)) {
+        return failure('resource-pool/bad-settings', 'proxyDomains 必须是字符串或字符串数组')
+      }
+      try {
+        patch.proxyDomains = parseProxyDomains(patch.proxyDomains).join('\n')
       } catch (error) {
         return failure('resource-pool/bad-settings', error instanceof Error ? error.message : String(error), 400)
       }
@@ -2117,11 +2126,10 @@ export function registerWebApi({
   /** POST /dsh-skill-pool/proxy/test — probe GitHub through one proxy. */
   const proxyTestRoute = async (request) => {
     const body = await readBody(request)
-    let candidate = typeof body.proxy === 'string' ? body.proxy : undefined
+    let candidate = typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined
     if (candidate === undefined) {
       const state = await readState()
-      const saved = typeof state.settings?.proxy === 'string' ? state.settings.proxy.trim() : ''
-      candidate = saved.length > 0 ? saved : configuredProxy
+      candidate = typeof state.settings?.proxyUrl === 'string' ? state.settings.proxyUrl : ''
     }
     let parsed
     try {

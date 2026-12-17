@@ -289,7 +289,11 @@ window.__ModuleLoader__.load({
         proxyLabel: '代理地址',
         proxyPlaceholder: 'http://127.0.0.1:7890 或 socks5://127.0.0.1:1080',
         proxyHint:
-          '仅作用于技能池自身的 GitHub / GitLab skill 下载，不修改系统或其它插件的网络设置。支持 HTTP_PROXY / HTTPS_PROXY 形式的 http://、https:// 地址，或 socks5://（socks5h://）地址；留空表示直连。保存后立即生效。',
+          '仅作用于技能池自身的 GitHub / GitLab skill 下载，不修改系统或其它插件的网络设置。只有域名列表命中的下载才使用上方代理地址；代理地址或域名列表任一为空时全部直连。保存后立即生效。',
+        proxyDomainsLabel: '走代理的域名',
+        proxyDomainsPlaceholder: '每行一个，例如：\ngithub.com\n*.github.com',
+        proxyDomainsHint:
+          '精确域名只匹配自身（github.com 不匹配 api.github.com）；*.domain 匹配任意深度子域。大小写不敏感，忽略目标端口；不要填写协议、端口或路径。',
         proxySave: '保存代理',
         proxyTest: '测试连接',
         proxyTesting: '测试中…',
@@ -591,7 +595,11 @@ window.__ModuleLoader__.load({
         proxyLabel: 'Proxy URL',
         proxyPlaceholder: 'http://127.0.0.1:7890 or socks5://127.0.0.1:1080',
         proxyHint:
-          'Applies only to this skill pool\u2019s GitHub / GitLab downloads; it never changes system or other plugins\u2019 network settings. Accepts an http:// or https:// HTTP_PROXY / HTTPS_PROXY address, or a socks5:// (socks5h://) address; leave empty for direct access. Takes effect after saving.',
+          'Applies only to this skill pool\u2019s GitHub / GitLab skill downloads; it never changes system or other plugins\u2019 network settings. Only downloads matching the domain list use the proxy URL above; if either the proxy URL or the domain list is empty, everything stays direct. Takes effect after saving.',
+        proxyDomainsLabel: 'Domains through proxy',
+        proxyDomainsPlaceholder: 'One per line, for example:\ngithub.com\n*.github.com',
+        proxyDomainsHint:
+          'An exact domain matches only itself (github.com does not match api.github.com); *.domain matches subdomains at any depth. Case-insensitive and port-agnostic; do not include a scheme, port, or path.',
         proxySave: 'Save proxy',
         proxyTest: 'Test connection',
         proxyTesting: 'Testing…',
@@ -661,7 +669,8 @@ window.__ModuleLoader__.load({
       autoUpdateSchedule: 'daily',
       autoUpdateTime: '03:00',
       autoUpdateIntervalHours: 6,
-      proxy: '',
+      proxyUrl: '',
+      proxyDomains: '',
     })
     const EMPTY_INVENTORY = Object.freeze({
       skills: [],
@@ -1157,7 +1166,8 @@ window.__ModuleLoader__.load({
         autoUpdateIntervalHours: [1, 2, 3, 6, 12, 24, 48, 72, 168].includes(Number(source.autoUpdateIntervalHours))
           ? Number(source.autoUpdateIntervalHours)
           : 6,
-        proxy: asString(source.proxy).trim(),
+        proxyUrl: asString(source.proxyUrl).trim(),
+        proxyDomains: asString(source.proxyDomains).trim(),
       }
       const lastRun = normalizeAutoUpdateRun(source.autoUpdateLastRun)
       if (lastRun !== null) settings.autoUpdateLastRun = lastRun
@@ -2946,8 +2956,10 @@ window.__ModuleLoader__.load({
       // Server name whose edit dialog is open, or ''.
       const [mcpEditor, setMcpEditor] = useState('')
       const [proxyDraft, setProxyDraft] = useState(null)
+      const [proxyDomainsDraft, setProxyDomainsDraft] = useState(null)
       const [proxyTestResult, setProxyTestResult] = useState(null)
       const proxyDraftRef = useRef(null)
+      const proxyDomainsDraftRef = useRef(null)
       // Set right after `loadMcpTools` exists; a disclosure save uses it to
       // refresh the card's discover status (the callback is defined earlier).
       const loadMcpToolsRef = useRef(null)
@@ -4178,28 +4190,32 @@ window.__ModuleLoader__.load({
         [flash, setBusyKey, surfaceWarning, settings.autoUpdateMode],
       )
 
-      /** Save the draft proxy address (empty clears the panel override). */
+      /** Save the draft proxy URL and domain list (empty either means direct). */
       const saveProxy = useCallback(
         async () => {
           const current = boardRef.current ? boardRef.current.state.settings : DEFAULT_SETTINGS
-          const draft = proxyDraftRef.current
-          const value = draft !== null ? asString(draft) : asString(current.proxy)
-          const ok = await saveSettings({ proxy: value.trim() })
+          const urlDraft = proxyDraftRef.current
+          const domainsDraft = proxyDomainsDraftRef.current
+          const proxyUrl = (urlDraft !== null ? asString(urlDraft) : asString(current.proxyUrl)).trim()
+          const proxyDomains = domainsDraft !== null ? asString(domainsDraft) : asString(current.proxyDomains)
+          const ok = await saveSettings({ proxyUrl, proxyDomains })
           if (ok && mounted.current) {
             proxyDraftRef.current = null
+            proxyDomainsDraftRef.current = null
             setProxyDraft(null)
+            setProxyDomainsDraft(null)
             setProxyTestResult(null)
           }
         },
         [saveSettings],
       )
 
-      /** Probe GitHub through the draft (or saved) proxy without saving it. */
+      /** Probe GitHub through the draft (or saved) proxy URL, ignoring the domain list. */
       const testProxy = useCallback(
         async () => {
           const current = boardRef.current ? boardRef.current.state.settings : DEFAULT_SETTINGS
           const draft = proxyDraftRef.current
-          const value = (draft !== null ? asString(draft) : asString(current.proxy)).trim()
+          const value = (draft !== null ? asString(draft) : asString(current.proxyUrl)).trim()
           if (value.length === 0) {
             setProxyTestResult({ state: 'error', message: TEXT.proxyEmpty })
             return
@@ -4207,7 +4223,7 @@ window.__ModuleLoader__.load({
           setBusyKey('proxy-test', true)
           setProxyTestResult({ state: 'testing', message: '' })
           try {
-            const payload = await request(`${API}/proxy/test`, { method: 'POST', body: { proxy: value } })
+            const payload = await request(`${API}/proxy/test`, { method: 'POST', body: { proxyUrl: value } })
             if (!mounted.current) return
             const result = asObject(payload.result)
             const ms = Number.isFinite(Number(result.ms)) ? Math.round(Number(result.ms)) : 0
@@ -6186,8 +6202,12 @@ window.__ModuleLoader__.load({
         const savingSettings = isBusy('settings')
         const autoRunBusy = isBusy('auto-update')
         const proxyTestBusy = isBusy('proxy-test')
-        const proxyValue = proxyDraft !== null ? asString(proxyDraft) : asString(settings.proxy)
-        const proxyDirty = proxyValue.trim() !== asString(settings.proxy)
+        const proxyValue = proxyDraft !== null ? asString(proxyDraft) : asString(settings.proxyUrl)
+        const proxyDomainsValue =
+          proxyDomainsDraft !== null ? asString(proxyDomainsDraft) : asString(settings.proxyDomains)
+        const proxyDirty =
+          proxyValue.trim() !== asString(settings.proxyUrl) ||
+          proxyDomainsValue.trim() !== asString(settings.proxyDomains).trim()
         const lastRun = asObject(settings.autoUpdateLastRun)
         const lastRunAt = asString(lastRun.at)
         const nextRunAt = asString(asObject(board && board.autoUpdate).nextRunAt)
@@ -6408,6 +6428,25 @@ window.__ModuleLoader__.load({
                 },
               }),
             ),
+            h(
+              'div',
+              { style: S.row },
+              h('span', { style: S.fieldLabel }, TEXT.proxyDomainsLabel),
+              h('textarea', {
+                value: proxyDomainsValue,
+                placeholder: TEXT.proxyDomainsPlaceholder,
+                rows: 4,
+                disabled: savingSettings,
+                style: { ...S.textarea, flex: 1, minWidth: 0, minHeight: '88px' },
+                onChange: (event) => {
+                  const next = asString(event && event.target && event.target.value)
+                  proxyDomainsDraftRef.current = next
+                  setProxyDomainsDraft(next)
+                  setProxyTestResult(null)
+                },
+              }),
+            ),
+            h('div', { style: S.cardDesc }, TEXT.proxyDomainsHint),
             h(
               'div',
               { style: SX.autoStatus },

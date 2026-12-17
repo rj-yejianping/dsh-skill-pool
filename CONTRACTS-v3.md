@@ -43,7 +43,7 @@
 15. **下载降级链（0.6.0）**：稀疏检出 → 2 s 后重试一次 → 全量 `git clone --depth 1` → tarball。
     每段计时；全部失败时错误信息携带整条链。下载超时 600 s、检查超时 30 s（插件 `Config` 的
     `gitTimeoutMs` / `checkTimeoutMs`）；`proxy` 注入 git 子进程与 HTTP 下载，`mirrorPrefix` 是
-    GitHub URL 的可选前缀。单来源 `POST /source/update` 也先 `ls-remote` 比 sha，未变则不下载。
+    GitHub URL 的可选前缀（0.7.5 起两项插件配置与镜像逻辑已移除；下载代理改由设置页按域名列表配置）。单来源 `POST /source/update` 也先 `ls-remote` 比 sha，未变则不下载。
 16. **批量更新的隔离**：缺失的子目录只让那一个来源失败（错误含子目录名），同组其余照常安装；
     整组都没变化时不下载。`lastCheck` 逐来源记录 `up-to-date` 或 `error`。
 

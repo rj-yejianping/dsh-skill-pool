@@ -318,35 +318,62 @@ test('auto-pull installs the moved tree and records the run', async (t) => {
   }
 })
 
-test('the settings route saves a normalized proxy and rejects unusable input', async () => {
+test('the settings route saves a normalized per-domain proxy and rejects unusable input', async () => {
   const api = await apiHarness()
   try {
-    const saved = await api.call('POST', '/settings', { patch: { proxy: 'socks5://127.0.0.1:1080' } })
+    const saved = await api.call('POST', '/settings', {
+      patch: {
+        proxyUrl: 'socks5://127.0.0.1:1080',
+        proxyDomains: ' GitHub.com \n*.GitHub.com\ngithub.com\n',
+      },
+    })
     assert.equal(saved.status, 200, JSON.stringify(saved.payload))
-    assert.equal(saved.payload.state.settings.proxy, 'socks5://127.0.0.1:1080')
+    assert.equal(saved.payload.state.settings.proxyUrl, 'socks5://127.0.0.1:1080')
+    assert.equal(saved.payload.state.settings.proxyDomains, 'github.com\n*.github.com')
 
     const envStyle = await api.call('POST', '/settings', {
-      patch: { proxy: 'HTTPS_PROXY=http://user:pass@proxy.local:8080' },
+      patch: {
+        proxyUrl: 'HTTPS_PROXY=http://user:pass@proxy.local:8080',
+        proxyDomains: 'API.GitHub.com\n*.github.com\n',
+      },
     })
     assert.equal(envStyle.status, 200, JSON.stringify(envStyle.payload))
-    assert.equal(envStyle.payload.state.settings.proxy, 'http://user:pass@proxy.local:8080')
+    assert.equal(envStyle.payload.state.settings.proxyUrl, 'http://user:pass@proxy.local:8080')
+    assert.equal(envStyle.payload.state.settings.proxyDomains, 'api.github.com\n*.github.com')
 
     const overview = await api.call('GET', '')
     assert.equal(overview.status, 200)
-    assert.equal(overview.payload.state.settings.proxy, 'http://user:pass@proxy.local:8080')
+    assert.equal(overview.payload.state.settings.proxyUrl, 'http://user:pass@proxy.local:8080')
+    assert.equal(overview.payload.state.settings.proxyDomains, 'api.github.com\n*.github.com')
 
-    const bad = await api.call('POST', '/settings', { patch: { proxy: 'ftp://proxy.local:21' } })
+    const bad = await api.call('POST', '/settings', { patch: { proxyUrl: 'ftp://proxy.local:21' } })
     assert.equal(bad.status, 400)
     assert.equal(bad.payload.ok, false)
     assert.equal(bad.payload.error.code, 'resource-pool/bad-settings')
     assert.match(bad.payload.error.message, /只支持/)
 
-    const persisted = await api.store.read({ fresh: true })
-    assert.equal(persisted.settings.proxy, 'http://user:pass@proxy.local:8080')
+    const badDomains = await api.call('POST', '/settings', {
+      patch: { proxyDomains: 'https://github.com\n' },
+    })
+    assert.equal(badDomains.status, 400)
+    assert.equal(badDomains.payload.ok, false)
+    assert.equal(badDomains.payload.error.code, 'resource-pool/bad-settings')
+    assert.match(badDomains.payload.error.message, /不要带协议、端口或路径/)
 
-    const cleared = await api.call('POST', '/settings', { patch: { proxy: '' } })
+    const persisted = await api.store.read({ fresh: true })
+    assert.equal(persisted.settings.proxyUrl, 'http://user:pass@proxy.local:8080')
+    assert.equal(persisted.settings.proxyDomains, 'api.github.com\n*.github.com')
+
+    const emptyList = await api.call('POST', '/settings', {
+      patch: { proxyUrl: 'http://user:pass@proxy.local:8080', proxyDomains: '' },
+    })
+    assert.equal(emptyList.status, 200)
+    assert.equal(emptyList.payload.state.settings.proxyDomains, '')
+
+    const cleared = await api.call('POST', '/settings', { patch: { proxyUrl: '', proxyDomains: '' } })
     assert.equal(cleared.status, 200)
-    assert.equal(cleared.payload.state.settings.proxy, '')
+    assert.equal(cleared.payload.state.settings.proxyUrl, '')
+    assert.equal(cleared.payload.state.settings.proxyDomains, '')
   } finally {
     await api.dispose()
   }
@@ -355,16 +382,16 @@ test('the settings route saves a normalized proxy and rejects unusable input', a
 test('the proxy test route validates input and reports an unreachable proxy without failing the request', async () => {
   const api = await apiHarness()
   try {
-    const bad = await api.call('POST', '/proxy/test', { proxy: 'ftp://proxy.local:21' })
+    const bad = await api.call('POST', '/proxy/test', { proxyUrl: 'ftp://proxy.local:21' })
     assert.equal(bad.status, 400)
     assert.equal(bad.payload.ok, false)
     assert.equal(bad.payload.error.code, 'resource-pool/bad-proxy')
 
-    const empty = await api.call('POST', '/proxy/test', { proxy: '' })
+    const empty = await api.call('POST', '/proxy/test', { proxyUrl: '' })
     assert.equal(empty.status, 400)
     assert.equal(empty.payload.error.code, 'resource-pool/bad-proxy')
 
-    const unreachable = await api.call('POST', '/proxy/test', { proxy: 'http://127.0.0.1:1' })
+    const unreachable = await api.call('POST', '/proxy/test', { proxyUrl: 'http://127.0.0.1:1' })
     assert.equal(unreachable.status, 200, JSON.stringify(unreachable.payload))
     assert.equal(unreachable.payload.ok, true)
     assert.equal(unreachable.payload.result.reachable, false)

@@ -265,7 +265,7 @@ globalThis.fetch = async (url, init = {}) => {
     payload = { ok: true, description: describeText }
   } else if (target.includes('/proxy/test')) {
     const body = JSON.parse(init.body || '{}')
-    const failed = String(body.proxy).includes('unreachable')
+    const failed = String(body.proxyUrl).includes('unreachable')
     payload = {
       ok: true,
       result: {
@@ -273,7 +273,7 @@ globalThis.fetch = async (url, init = {}) => {
         status: failed ? 0 : 200,
         ms: 12,
         error: failed ? '连接被拒绝' : '',
-        proxy: body.proxy,
+        proxy: body.proxyUrl,
       },
     }
   } else if (target.includes('/settings')) {
@@ -709,7 +709,7 @@ test('the settings proxy card tests a draft and saves it through the API', async
   itemResponse = null
   boardState = {
     version: 4,
-    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxy: '' },
+    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxyUrl: '', proxyDomains: '' },
     skills: {},
     mcp: {},
     sources: {},
@@ -731,8 +731,17 @@ test('the settings proxy card tests a draft and saves it through the API', async
       String(node.props.placeholder || '').includes('socks5://'),
   )[0]
   assert.ok(input, 'proxy input rendered')
+  const domains = findAll(
+    tree,
+    (node) =>
+      node.type === 'textarea' &&
+      node.props &&
+      String(node.props.placeholder || '').includes('One per line'),
+  )[0]
+  assert.ok(domains, 'proxy domains textarea rendered')
 
   input.props.onChange({ target: { value: 'socks5://127.0.0.1:1080' } })
+  domains.props.onChange({ target: { value: 'github.com\n*.github.com' } })
   await sleep(20)
 
   const testButton = byText(tree, 'Test connection')[0]
@@ -741,7 +750,7 @@ test('the settings proxy card tests a draft and saves it through the API', async
   await sleep(40)
   const testCall = calls.find((call) => call.target.includes('/proxy/test'))
   assert.ok(testCall, 'POST /proxy/test fired')
-  assert.equal(JSON.parse(testCall.body).proxy, 'socks5://127.0.0.1:1080')
+  assert.equal(JSON.parse(testCall.body).proxyUrl, 'socks5://127.0.0.1:1080')
   assert.ok(textOf(tree).includes('Connected (HTTP 200, 12 ms)'), 'probe result rendered')
   assert.ok(textOf(tree).includes('Download proxy'), 'proxy card rendered')
 
@@ -751,6 +760,9 @@ test('the settings proxy card tests a draft and saves it through the API', async
   await sleep(40)
   const saveCall = calls.find((call) => call.method === 'POST' && call.target.endsWith('/settings'))
   assert.ok(saveCall, 'POST /settings fired')
-  assert.equal(JSON.parse(saveCall.body).patch.proxy, 'socks5://127.0.0.1:1080')
-  assert.equal(boardState.settings.proxy, 'socks5://127.0.0.1:1080')
+  const savedPatch = JSON.parse(saveCall.body).patch
+  assert.equal(savedPatch.proxyUrl, 'socks5://127.0.0.1:1080')
+  assert.equal(savedPatch.proxyDomains, 'github.com\n*.github.com')
+  assert.equal(boardState.settings.proxyUrl, 'socks5://127.0.0.1:1080')
+  assert.equal(boardState.settings.proxyDomains, 'github.com\n*.github.com')
 })

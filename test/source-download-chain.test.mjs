@@ -238,17 +238,26 @@ test('groupGitSources puts one repository and branch on one clone', async (t) =>
   assert.match(rejected[0].error, /只有 Git 来源/)
 })
 
-test('configureLibrary normalizes the mirror prefix and echoes the policy', () => {
+test('configureLibrary normalizes the per-domain proxy policy and echoes it', () => {
   const applied = configureLibrary({
     downloadTimeoutMs: 120_000,
     checkTimeoutMs: 15_000,
-    mirrorPrefix: 'https://mirror.example',
+    proxyUrl: 'HTTP_PROXY=http://user:pass@proxy.local:8080',
+    proxyDomains: ' GitHub.com \n*.GitHub.com\n\ngithub.com',
   })
 
   assert.equal(applied.downloadTimeoutMs, 120_000)
   assert.equal(applied.checkTimeoutMs, 15_000)
-  assert.equal(applied.mirrorPrefix, 'https://mirror.example/')
+  assert.equal(applied.proxyUrl, 'http://user:pass@proxy.local:8080')
+  assert.deepEqual(applied.proxyDomains, ['github.com', '*.github.com'])
 
   // Restore the shipped policy for the rest of the suite.
-  assert.equal(configureLibrary({ downloadTimeoutMs: 600_000, checkTimeoutMs: 30_000, mirrorPrefix: '' }).mirrorPrefix, '')
+  const restored = configureLibrary({
+    downloadTimeoutMs: 600_000,
+    checkTimeoutMs: 30_000,
+    proxyUrl: '',
+    proxyDomains: '',
+  })
+  assert.equal(restored.proxyUrl, '')
+  assert.deepEqual(restored.proxyDomains, [])
 })

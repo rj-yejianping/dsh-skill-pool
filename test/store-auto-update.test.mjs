@@ -159,10 +159,12 @@ test('recordAutoUpdateRun normalizes counters and the outcome status', () => {
   })
 })
 
-test('proxy setting defaults to direct and round-trips through state patches', () => {
-  assert.equal(defaultSettings().proxy, '')
+test('per-domain proxy settings default to direct and round-trip through state patches', () => {
+  assert.equal(defaultSettings().proxyUrl, '')
+  assert.equal(defaultSettings().proxyDomains, '')
   const legacy = normalizeReadableState(legacyDocument())
-  assert.equal(legacy.settings.proxy, '')
+  assert.equal(legacy.settings.proxyUrl, '')
+  assert.equal(legacy.settings.proxyDomains, '')
 
   const state = normalizeState(
     legacyDocument({
@@ -170,24 +172,48 @@ test('proxy setting defaults to direct and round-trips through state patches', (
         enabled: true,
         mcpGate: true,
         gateDefaultSkills: false,
-        proxy: 'socks5://127.0.0.1:1080',
+        proxyUrl: 'socks5://127.0.0.1:1080',
+        proxyDomains: ' GitHub.com \n*.GitHub.com\ngithub.com\n',
       },
     }),
   )
-  assert.equal(state.settings.proxy, 'socks5://127.0.0.1:1080')
-  const patched = applySettingsPatch(state, { proxy: 'HTTP_PROXY=http://user:pass@proxy.local:8080' })
-  assert.equal(patched.settings.proxy, 'http://user:pass@proxy.local:8080')
-  const cleared = applySettingsPatch(patched, { proxy: '' })
-  assert.equal(cleared.settings.proxy, '')
+  assert.equal(state.settings.proxyUrl, 'socks5://127.0.0.1:1080')
+  assert.equal(state.settings.proxyDomains, 'github.com\n*.github.com')
+  const patched = applySettingsPatch(state, {
+    proxyUrl: 'HTTP_PROXY=http://user:pass@proxy.local:8080',
+    proxyDomains: 'api.github.com\n',
+  })
+  assert.equal(patched.settings.proxyUrl, 'http://user:pass@proxy.local:8080')
+  assert.equal(patched.settings.proxyDomains, 'api.github.com')
+  const cleared = applySettingsPatch(patched, { proxyUrl: '', proxyDomains: '' })
+  assert.equal(cleared.settings.proxyUrl, '')
+  assert.equal(cleared.settings.proxyDomains, '')
+
+  // The retired single-proxy field is ignored and dropped, never migrated.
+  const retired = normalizeReadableState(
+    legacyDocument({
+      settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxy: 'socks5://127.0.0.1:1080' },
+    }),
+  )
+  assert.equal(Object.hasOwn(retired.settings, 'proxy'), false)
+  assert.equal(retired.settings.proxyUrl, '')
 })
 
-test('an unreadable proxy value is refused on read instead of silently enabled', () => {
+test('unreadable proxy settings are refused on read instead of silently enabled', () => {
   const document = legacyDocument({
-    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxy: 'ftp://proxy.local:21' },
+    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxyUrl: 'ftp://proxy.local:21' },
   })
   assert.throws(() => normalizeReadableState(document), StateReadError)
+  const badDomains = legacyDocument({
+    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxyDomains: 'https://github.com' },
+  })
+  assert.throws(() => normalizeReadableState(badDomains), StateReadError)
   const nonString = legacyDocument({
-    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxy: 42 },
+    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxyUrl: 42 },
   })
   assert.throws(() => normalizeReadableState(nonString), StateReadError)
+  const nonStringDomains = legacyDocument({
+    settings: { enabled: true, mcpGate: true, gateDefaultSkills: false, proxyDomains: 42 },
+  })
+  assert.throws(() => normalizeReadableState(nonStringDomains), StateReadError)
 })

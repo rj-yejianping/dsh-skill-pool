@@ -34,6 +34,8 @@ const MAX_HANDSHAKE_BYTES = 16 * 1024
 const MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 /** Default connectivity-test deadline. */
 const DEFAULT_TEST_TIMEOUT_MS = 10_000
+/** One DNS label: letters, digits, inner hyphens, at most 63 characters. */
+const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 
 /** Proxy URL schemes accepted in the settings field. */
 const PROXY_SCHEMES = new Set(['http:', 'https:', 'socks:', 'socks5:', 'socks5h:'])
@@ -141,6 +143,137 @@ export function validateProxyUrl(value) {
   const parsed = parseProxyUrl(value)
   if (parsed === null) throw new Error('请填写代理地址，例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080')
   return parsed
+}
+
+/**
+ * Parse and normalize one proxy domain entry.
+ *
+ * Only a bare hostname (`github.com`) or a leading wildcard (`*.github.com`)
+ * is accepted: scheme, port, path, query and credentials are rejected because
+ * the download proxy is selected by hostname and the proxy URL carries its own
+ * port and credentials. Matching is case-insensitive, so the result is
+ * lower-cased.
+ *
+ * @param {unknown} value - one line from the domain list.
+ * @returns {string} normalized hostname or wildcard pattern.
+ * @throws {Error} when the entry is not a usable hostname/pattern.
+ */
+export function parseProxyDomain(value) {
+  if (typeof value !== 'string') throw new Error('域名条目必须是字符串')
+  const original = value.trim()
+  if (original.length === 0) throw new Error('域名条目不能为空')
+  let text = original.toLowerCase()
+  let wildcard = false
+  if (text.startsWith('*.')) {
+    wildcard = true
+    text = text.slice(2)
+  }
+  if (text.length === 0) throw new Error(`域名格式无效：${original}（通配符后面缺少域名）`)
+  if (text.includes('*')) {
+    throw new Error(`域名格式无效：${original}（通配符只能写成 *.domain 形式）`)
+  }
+  if (/[/:?#@\s]/.test(text)) {
+    throw new Error(`域名格式无效：${original}（只填写主机名或 *.domain，不要带协议、端口或路径）`)
+  }
+  if (text.length > 253) throw new Error(`域名过长：${original}`)
+  for (const label of text.split('.')) {
+    if (!DOMAIN_LABEL_RE.test(label)) throw new Error(`域名格式无效：${original}`)
+  }
+  return wildcard ? `*.${text}` : text
+}
+
+/**
+ * Parse a multiline domain list (or an array of entries), dropping blanks and
+ * duplicates while preserving order.
+ *
+ * @param {string|string[]|undefined|null} value - textarea text or stored array.
+ * @returns {string[]} canonical entries; empty when no domain is configured.
+ * @throws {Error} when any non-blank entry is invalid.
+ */
+export function parseProxyDomains(value) {
+  if (value === undefined || value === null) return []
+  let lines
+  if (typeof value === 'string') lines = value.split(/\r?\n/)
+  else if (Array.isArray(value)) lines = value.map((entry) => (typeof entry === 'string' ? entry : String(entry)))
+  else throw new Error('域名列表必须是字符串或字符串数组')
+  const seen = new Set()
+  const result = []
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (line.length === 0) continue
+    const normalized = parseProxyDomain(line)
+    if (!seen.has(normalized)) {
+      seen.add(normalized)
+      result.push(normalized)
+    }
+  }
+  return result
+}
+
+/** Strict canonical multiline form used at API boundaries. */
+export function formatProxyDomains(value) {
+  return parseProxyDomains(value).join('\n')
+}
+
+/** Lenient canonical form used when normalizing a stored document. */
+export function cleanProxyDomains(value) {
+  try {
+    return formatProxyDomains(value)
+  } catch {
+    return ''
+  }
+}
+
+/** Split a stored domain string/array into lowercase patterns for matching. */
+function domainPatterns(domains) {
+  if (Array.isArray(domains)) return domains.map((entry) => String(entry).trim().toLowerCase()).filter(Boolean)
+  if (typeof domains === 'string') {
+    return domains
+      .split(/\r?\n/)
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean)
+  }
+  return []
+}
+
+/**
+ * Return the most specific domain pattern matching a target hostname, or null.
+ *
+ * Exact entries match only themselves. A `*.domain` pattern matches any depth
+ * of subdomain (`a.b.domain`, `a.domain`) but not the apex `domain` itself;
+ * when both an exact entry and a wildcard match in a future per-rule setup, the
+ * exact entry wins, then the longest suffix.
+ *
+ * @param {string} host - target hostname (port already removed by URL.hostname).
+ * @param {string|string[]} domains - configured domain entries.
+ * @returns {string|null} matching pattern.
+ */
+export function proxyDomainForHost(host, domains) {
+  let target = String(host ?? '').trim().toLowerCase().replace(/\.$/, '')
+  if (target.startsWith('[') && target.endsWith(']')) target = target.slice(1, -1)
+  if (target.length === 0) return null
+  let best = null
+  let bestScore = -1
+  for (const pattern of domainPatterns(domains)) {
+    let score = -1
+    if (pattern.startsWith('*.')) {
+      const base = pattern.slice(2)
+      if (target.length > base.length + 1 && target.endsWith(`.${base}`)) score = base.length
+    } else if (target === pattern) {
+      // Exact matches outrank wildcards regardless of label length.
+      score = pattern.length + 1_000
+    }
+    if (score >= 0 && score > bestScore) {
+      best = pattern
+      bestScore = score
+    }
+  }
+  return best
+}
+
+/** Whether a target hostname is covered by the configured domain list. */
+export function shouldProxyHost(host, domains) {
+  return proxyDomainForHost(host, domains) !== null
 }
 
 /** An error that preserves the caller's abort reason. */

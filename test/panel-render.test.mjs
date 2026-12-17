@@ -110,7 +110,8 @@ function mcpBoard(options = {}) {
         autoUpdateSchedule: 'daily',
         autoUpdateTime: '03:00',
         autoUpdateIntervalHours: 6,
-        proxy: '',
+        proxyUrl: '',
+        proxyDomains: '',
       },
       skills: {},
       mcp: { kb: entry },
@@ -164,13 +165,17 @@ test('the settings tab renders the automatic-update card', () => {
 
 test('the settings tab renders the download proxy card', () => {
   const board = mcpBoard()
-  board.state.settings.proxy = 'socks5://127.0.0.1:1080'
+  board.state.settings.proxyUrl = 'socks5://127.0.0.1:1080'
+  board.state.settings.proxyDomains = 'github.com\n*.github.com'
   boardSeed = board
   hookSeeds = new Map([[5, 'settings']])
   const html = renderPanel()
   assert.ok(html.includes('Download proxy'), html)
   assert.ok(html.includes('Proxy URL'), html)
   assert.ok(html.includes('socks5://127.0.0.1:1080'), html)
+  assert.ok(html.includes('Domains through proxy'), html)
+  assert.ok(html.includes('github.com'), html)
+  assert.ok(html.includes('*.github.com'), html)
   assert.ok(html.includes('Save proxy'), html)
   assert.ok(html.includes('Test connection'), html)
   hookSeeds = new Map()

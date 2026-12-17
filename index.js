@@ -58,32 +58,25 @@ export const Config = z.object({
   enabled: z.boolean().default(true).description('Master switch; false keeps the panel but never gates a session.'),
   gitTimeoutMs: z.number().default(600_000).description('Timeout for one download: sparse clone, full clone, tarball fetch and tar unpack (ms). Raise it on a throttled link; the whole chain is per source.'),
   checkTimeoutMs: z.number().default(30_000).description('Timeout for one small check request: git ls-remote, commits API, GitLab tree listing (ms). Kept short so a dead link fails fast instead of stalling a check-all.'),
-  proxy: z.string().default('').description('Fallback proxy URL for GitHub/GitLab downloads when the Settings panel field is empty, e.g. http://user:pass@host:port or socks5://host:port. Injected into git subprocesses and used for HTTP archive/API downloads. Empty means direct.'),
-  mirrorPrefix: z.string().default('').description('URL prefix prepended to GitHub clone and archive URLs, ghproxy style (e.g. https://mirror.example/). Empty means no mirror.'),
 })
 
 /**
  * Mount the plugin.
  * @param {import('@deepseek-ai/cordis').Context} ctx - plugin context.
- * @param {{ file?: string, enabled?: boolean, gitTimeoutMs?: number, checkTimeoutMs?: number, proxy?: string, mirrorPrefix?: string }} [config] - validated configuration.
+ * @param {{ file?: string, enabled?: boolean, gitTimeoutMs?: number, checkTimeoutMs?: number }} [config] - validated configuration.
  */
 export function apply(ctx, config = {}) {
   const logger = ctx.logger ?? undefined
   const file = typeof config.file === 'string' && config.file.trim().length > 0 ? config.file.trim() : statePath()
   const store = new StateStore({ file, logger, version: VERSION })
   const masterEnabled = config.enabled !== false
-  // A profile-level proxy remains the fallback when the panel setting is empty;
-  // the panel's own value is synchronised by the web API whenever state is read
-  // or saved.
-  const fallbackProxy = typeof config.proxy === 'string' ? config.proxy : ''
   // Download policy lives in the library module so the routes do not have to
   // thread a settings object through every signature. Applied before any route
-  // can run.
+  // can run; the panel's per-domain proxy settings are synchronised by the web
+  // API whenever state is read or saved.
   configureLibrary({
     downloadTimeoutMs: config.gitTimeoutMs,
     checkTimeoutMs: config.checkTimeoutMs,
-    proxy: fallbackProxy,
-    mirrorPrefix: config.mirrorPrefix,
     logger,
   })
 
@@ -233,7 +226,6 @@ export function apply(ctx, config = {}) {
     mounts,
     meta,
     logger,
-    fallbackProxy,
     // Per-server discover registration status: the panel must be able to say
     // "发现入口不可用：名称冲突" instead of offering a switch that cannot work.
     discoverStatus: (server) => disclosure.statusOf(server),
