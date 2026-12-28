@@ -9,18 +9,43 @@
  */
 
 import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 
-const DSH_ROOT = process.env.DSH_FEASIBILITY_ROOT ?? '/opt/dsh/lib/node_modules/@deepseek-ai/dsh'
+const DSH_VERSION = '0.4.0-rc.1'
+/** Prefer an explicit root, then the traditional /opt install, then npm -g. */
+function resolveDshRoot() {
+  const candidates = [
+    process.env.DSH_FEASIBILITY_ROOT,
+    '/opt/dsh/lib/node_modules/@deepseek-ai/dsh',
+    '/usr/local/lib/node_modules/@deepseek-ai/dsh',
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    const manifest = join(candidate, 'package.json')
+    if (!existsSync(manifest)) continue
+    try {
+      if (JSON.parse(readFileSync(manifest, 'utf8')).version === DSH_VERSION) return candidate
+    } catch { /* keep looking */ }
+  }
+  return candidates[0]
+}
+const DSH_ROOT = resolveDshRoot()
 const load = (id) => import(pathToFileURL(join(DSH_ROOT, 'node_modules', id)).href)
 
-const [{ Context }, { createScope }, { default: SystemPrompt }, { default: ToolsService }] = await Promise.all([
+const [
+  { Context, Service },
+  { createScope },
+  { default: SystemPrompt },
+  { default: ToolsService, projectToolSchema },
+  NativeExecutor,
+] = await Promise.all([
   load('@deepseek-ai/cordis/lib/index.js'),
   load('@deepseek-ai/dsh-scope/lib/index.js'),
   load('@deepseek-ai/dsh-system-prompt/lib/index.js'),
   load('@deepseek-ai/dsh-tools/lib/index.js'),
+  load('@deepseek-ai/dsh-tool-registry-native/lib/index.js'),
 ])
 
 function definition(name) {
@@ -37,7 +62,17 @@ function definition(name) {
 
 async function harness() {
   const root = new Context()
+  class ProbeSessionProjections extends Service {
+    constructor(ctx) {
+      super(ctx, 'sessionProjections')
+    }
+    async register() {
+      return { stateOf: () => undefined, readerFor: () => () => undefined, dispose: async () => {} }
+    }
+  }
+  await root.plugin(ProbeSessionProjections)
   await root.plugin(SystemPrompt)
+  await root.plugin(NativeExecutor)
   await root.plugin(ToolsService)
   const key = {}
   let hostCtx
@@ -60,7 +95,7 @@ async function harness() {
     hostCtx,
     disposers,
     visible() {
-      return root.tools.schemas(key).map((schema) => schema.name)
+      return root.tools.getAll(key).map((definition) => projectToolSchema(definition, true).name)
     },
     async dispose() {
       await root.fiber.dispose()

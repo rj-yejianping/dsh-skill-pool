@@ -9,6 +9,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -17,7 +18,24 @@ import { collectMcpServers } from '../src/inventory.js'
 import { hasServerTools } from '../src/mount.js'
 import { isAmbiguousMcpToolName, mcpServerOf } from '../src/rules.js'
 
-const DSH_ROOT = process.env.DSH_FEASIBILITY_ROOT ?? '/opt/dsh/lib/node_modules/@deepseek-ai/dsh'
+const DSH_VERSION = '0.4.0-rc.1'
+/** Prefer an explicit root, then the traditional /opt install, then npm -g. */
+function resolveDshRoot() {
+  const candidates = [
+    process.env.DSH_FEASIBILITY_ROOT,
+    '/opt/dsh/lib/node_modules/@deepseek-ai/dsh',
+    '/usr/local/lib/node_modules/@deepseek-ai/dsh',
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    const manifest = join(candidate, 'package.json')
+    if (!existsSync(manifest)) continue
+    try {
+      if (JSON.parse(readFileSync(manifest, 'utf8')).version === DSH_VERSION) return candidate
+    } catch { /* keep looking */ }
+  }
+  return candidates[0]
+}
+const DSH_ROOT = resolveDshRoot()
 
 async function publicToolName() {
   const module = await import(

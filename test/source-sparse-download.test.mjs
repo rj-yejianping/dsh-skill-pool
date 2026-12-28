@@ -10,11 +10,14 @@
  */
 
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+
+const hasGit = spawnSync('git', ['--version'], { stdio: 'ignore' }).status === 0
+const gitTest = hasGit ? test : test.skip
 
 import { downloadRepo, remoteShaViaGit, sparseCloneRepo } from '../src/library.js'
 
@@ -74,7 +77,7 @@ function githubRepo(fixture) {
   }
 }
 
-test('sparseCloneRepo materialises only the requested sub-directory', async (t) => {
+gitTest('sparseCloneRepo materialises only the requested sub-directory', async (t) => {
   const fixture = await makeFixtureRepo(t)
   const workDir = await mkdtemp(join(tmpdir(), 'rp-sparse-work-'))
   t.after(() => rm(workDir, { recursive: true, force: true }))
@@ -94,7 +97,7 @@ test('sparseCloneRepo materialises only the requested sub-directory', async (t) 
   assert.match(result.digest, /^sha256:[0-9a-f]{32}$/)
 })
 
-test('sparse clone keeps the whole tree when the source names no sub-directory', async (t) => {
+gitTest('sparse clone keeps the whole tree when the source names no sub-directory', async (t) => {
   const fixture = await makeFixtureRepo(t)
   const workDir = await mkdtemp(join(tmpdir(), 'rp-sparse-work-'))
   t.after(() => rm(workDir, { recursive: true, force: true }))
@@ -114,7 +117,7 @@ test('sparse clone keeps the whole tree when the source names no sub-directory',
   ])
 })
 
-test('downloadRepo answers a GitHub source through the sparse path', async (t) => {
+gitTest('downloadRepo answers a GitHub source through the sparse path', async (t) => {
   const fixture = await makeFixtureRepo(t)
   const repo = githubRepo(fixture)
 
@@ -126,7 +129,7 @@ test('downloadRepo answers a GitHub source through the sparse path', async (t) =
   assert.deepEqual(await listFiles(result.extractDir), ['repo/skills/beta/SKILL.md'])
 })
 
-test('a failed clone names the git sub-command it could not run', async (t) => {
+gitTest('a failed clone names the git sub-command it could not run', async (t) => {
   const fixture = await makeFixtureRepo(t)
   const workDir = await mkdtemp(join(tmpdir(), 'rp-sparse-work-'))
   t.after(() => rm(workDir, { recursive: true, force: true }))
@@ -142,7 +145,7 @@ test('a failed clone names the git sub-command it could not run', async (t) => {
   )
 })
 
-test('a sub-directory name that looks like a glob is still checked out literally', async (t) => {
+gitTest('a sub-directory name that looks like a glob is still checked out literally', async (t) => {
   const fixture = await makeFixtureRepo(t)
   // Cone-mode sparse checkout rejects `*?[]\` in a directory name unless the
   // check is skipped; a repository may legitimately hold such a name.
@@ -165,7 +168,7 @@ test('a sub-directory name that looks like a glob is still checked out literally
   assert.deepEqual(await listFiles(result.extractDir), ['repo/skills/b[eta]/SKILL.md'])
 })
 
-test('remoteShaViaGit reads the branch head without the commits API', async (t) => {
+gitTest('remoteShaViaGit reads the branch head without the commits API', async (t) => {
   const fixture = await makeFixtureRepo(t)
 
   const sha = await remoteShaViaGit({ repo: githubRepo(fixture), branch: 'main' })
@@ -173,7 +176,7 @@ test('remoteShaViaGit reads the branch head without the commits API', async (t) 
   assert.equal(sha, fixture.sha)
 })
 
-test('remoteShaViaGit refuses a missing branch so the API fallback can answer', async (t) => {
+gitTest('remoteShaViaGit refuses a missing branch so the API fallback can answer', async (t) => {
   const fixture = await makeFixtureRepo(t)
 
   await assert.rejects(

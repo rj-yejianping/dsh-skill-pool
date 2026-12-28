@@ -48,8 +48,24 @@ const RESOURCE_TOOL_NAMES = new Set([
   'read_mcp_resource',
 ])
 
-const DSH_ROOT = process.env.DSH_FEASIBILITY_ROOT
-  ?? '/opt/dsh/lib/node_modules/@deepseek-ai/dsh'
+const DSH_VERSION = '0.4.0-rc.1'
+/** Prefer an explicit root, then the traditional /opt install, then npm -g. */
+function resolveDshRoot() {
+  const candidates = [
+    process.env.DSH_FEASIBILITY_ROOT,
+    '/opt/dsh/lib/node_modules/@deepseek-ai/dsh',
+    '/usr/local/lib/node_modules/@deepseek-ai/dsh',
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    const manifest = join(candidate, 'package.json')
+    if (!existsSync(manifest)) continue
+    try {
+      if (JSON.parse(readFileSync(manifest, 'utf8')).version === DSH_VERSION) return candidate
+    } catch { /* keep looking */ }
+  }
+  return candidates[0]
+}
+const DSH_ROOT = resolveDshRoot()
 /** Required mode makes an absent host runtime fail the command instead of skipping. */
 const REQUIRE_FEASIBILITY = process.env.DSH_FEASIBILITY_REQUIRED === '1'
 
@@ -222,8 +238,8 @@ async function loadDsh() {
     throw new Error(`installed DSH package not found at ${DSH_ROOT}`)
   }
   const pkg = JSON.parse(await readFile(join(DSH_ROOT, 'package.json'), 'utf8'))
-  if (pkg.version !== '0.2.2-rc.3') {
-    throw new Error(`expected installed DSH 0.2.2-rc.3, found ${String(pkg.version)} at ${DSH_ROOT}`)
+  if (pkg.version !== DSH_VERSION) {
+    throw new Error(`expected installed DSH ${DSH_VERSION}, found ${String(pkg.version)} at ${DSH_ROOT}`)
   }
   const load = id => import(pathToFileURL(join(DSH_ROOT, 'node_modules', id)).href)
   const [cordis, scope, systemPrompt, tools, pipeline, native, resources, client, manager] = await Promise.all([
@@ -232,7 +248,7 @@ async function loadDsh() {
     load('@deepseek-ai/dsh-system-prompt/lib/index.js'),
     load('@deepseek-ai/dsh-tools/lib/index.js'),
     load('@deepseek-ai/dsh-tools/lib/pipeline.js'),
-    load('@deepseek-ai/dsh-tool-executor-native/lib/index.js'),
+    load('@deepseek-ai/dsh-tool-registry-native/lib/index.js'),
     load('@deepseek-ai/dsh-mcp-resources/lib/index.js'),
     load('@deepseek-ai/dsh-mcp-client/lib/index.js'),
     load('@deepseek-ai/dsh-mcp-manager/lib/index.js'),
@@ -240,14 +256,19 @@ async function loadDsh() {
   return {
     version: pkg.version,
     Context: cordis.Context,
+    Service: cordis.Service,
     createScope: scope.createScope,
     SystemPrompt: systemPrompt.default,
     renderPrompt: systemPrompt.renderPrompt,
     ToolsService: tools.default,
     ToolExecutionPipeline: pipeline.ToolExecutionPipeline,
+    ToolStep: pipeline.ToolStep,
+    projectToolSchema: tools.projectToolSchema,
+    ToolNotFoundError: tools.ToolNotFoundError,
     NativeExecutor: native,
     McpResources: resources.default,
     McpClient: client,
+    McpClientHost: client.McpClientHost,
     McpManager: manager.default,
   }
 }
@@ -335,7 +356,7 @@ function dispatchDenial(reason) {
 }
 
 function mcpPublicNames(root) {
-  return root.tools.definitions()
+  return root.tools.getAll()
     .map(definition => definition.name)
     .filter(name => name.startsWith('mcp__'))
     .sort()
@@ -408,10 +429,25 @@ async function createHarness(t, options = {}) {
   await writeFile(serverFile, TEST_SERVER_SOURCE, { mode: 0o600 })
 
   const root = new dsh.Context()
+  // DSH 0.4's SystemPrompt injects sessionProjections; the probes exercise
+  // tools and MCP, so a registration-only stub is enough to activate it.
+  class ProbeSessionProjections extends dsh.Service {
+    constructor(ctx) {
+      super(ctx, 'sessionProjections')
+    }
+    async register() {
+      return { stateOf: () => undefined, readerFor: () => () => undefined, dispose: async () => {} }
+    }
+  }
+  await root.plugin(ProbeSessionProjections)
   await root.plugin(dsh.SystemPrompt)
   await root.plugin(dsh.ToolsService)
   await root.plugin(dsh.NativeExecutor)
   await root.plugin(dsh.McpResources)
+  // DSH 0.4's McpManager owns and provides its own McpClientHost, while the
+  // direct-mount harness owns one explicitly. Never register two hosts on the
+  // same root.
+  const host = options.manager === true ? undefined : new dsh.McpClientHost(root)
 
   const harness = {
     root,
@@ -420,9 +456,11 @@ async function createHarness(t, options = {}) {
     clients: new Map(),
     disposed: false,
     async mount(spec) {
+      if (host === undefined) throw new Error('direct mount is unavailable in manager mode')
       const normalized = normalizeSpec(spec)
-      const fiber = await root.plugin(dsh.McpClient, clientConfig(harness, normalized))
-      const statusHandle = dsh.McpClient.connectionStatusOf(fiber)
+      const config = host.validate(clientConfig(harness, normalized), ['probe', normalized.serverName])
+      const fiber = host.mount(config)
+      const statusHandle = await fiber.ready
       assert.ok(statusHandle, `mcp-client(${normalized.serverName}) exposes a status handle`)
       harness.clients.set(normalized.serverName, { spec: normalized, fiber, statusHandle })
       return normalized
@@ -503,18 +541,22 @@ function modelSelection() {
 }
 
 function resolveFor(root, agent) {
-  return root.tools.resolve({
-    agent,
-    modelSelection: modelSelection(),
-    signal: new AbortController().signal,
-  })
+  return dsh.ToolStep.capture(root.tools, agent)
+}
+
+function stepNames(set) {
+  return new Set(set.declarations.map(definition => definition.name))
+}
+
+function visibleSchemas(root, scope) {
+  return root.tools.getAll(scope).map(definition => dsh.projectToolSchema(definition, true))
 }
 
 async function callTool(root, name, args = {}, options = {}) {
   const batch = await root.tools.execute({
     signal: options.signal ?? new AbortController().signal,
     ...options.agent === undefined ? {} : { agent: options.agent },
-    ...options.toolSet === undefined ? {} : { toolSet: options.toolSet },
+    ...options.toolStep === undefined ? {} : { toolStep: options.toolStep },
     calls: [{
       type: 'tool-call',
       id: `feasibility-call-${++callCounter}`,
@@ -523,6 +565,28 @@ async function callTool(root, name, args = {}, options = {}) {
     }],
   })
   return batch.results[0].result
+}
+
+/**
+ * DSH 0.4's ToolExecutionPipeline takes (ctx, source) where the source is the
+ * ToolsService's registry lookup and refusal view. Rebuild that view from the
+ * root registry so staged prepare/dispatch/complete tests exercise the same
+ * contract as tools.execute().
+ */
+function createPipeline(root) {
+  return new dsh.ToolExecutionPipeline(root, {
+    get(name, scope, toolStep) {
+      const entry = root.tools.get(name, scope)
+      return entry !== undefined && (toolStep?.declares(entry) ?? true) ? entry : undefined
+    },
+    reject(exec) {
+      if (root.tools.get(exec.name, exec.agent) !== undefined) return undefined
+      const callable = exec.toolStep === undefined
+        ? root.tools.getAll(exec.agent)
+        : exec.toolStep.declarations.filter(entry => root.tools.get(entry.name, exec.agent) === entry)
+      return new dsh.ToolNotFoundError(exec.name, [...new Set(callable.map(entry => entry.name))])
+    },
+  })
 }
 
 function expectedNames(specs) {
@@ -534,12 +598,12 @@ function expectedNames(specs) {
 // ---------------------------------------------------------------------------
 
 feasibilityTest('environment: the installed DSH tools/scoping/execution packages are the tested version', async () => {
-  assert.equal(dsh.version, '0.2.2-rc.3')
+  assert.equal(dsh.version, DSH_VERSION)
   assert.equal(typeof dsh.Context, 'function')
   assert.equal(typeof dsh.ToolsService, 'function')
   assert.equal(typeof dsh.ToolExecutionPipeline, 'function')
   assert.equal(typeof dsh.McpClient.apply, 'function')
-  assert.equal(typeof dsh.McpClient.connectionStatusOf, 'function')
+  assert.equal(typeof dsh.McpClientHost, 'function')
   assert.equal(typeof dsh.McpManager, 'function')
   // The package root does not export a naming helper. The package's ./src/*
   // subpath points at TypeScript source; this probe does not treat that as a
@@ -685,42 +749,38 @@ feasibilityTest('dynamic sync: a tool added between steps appears only in the ne
   const echo = expectedPublicName('alpha', 'feasibility_echo')
 
   const oldSet = await resolveFor(h.root, scopes.a)
-  assert.equal(oldSet.view(scopes.a).has(search), true)
-  assert.equal(oldSet.view(scopes.a).has(added), false)
+  assert.equal(stepNames(oldSet).has(search), true)
+  assert.equal(stepNames(oldSet).has(added), false)
 
   const result = await callTool(h.root, expectedPublicName('alpha', 'feasibility_change_tools'), {}, {
     agent: scopes.a,
-    toolSet: oldSet,
+    toolStep: oldSet,
   })
   assert.equal(result.isError, false)
   await waitFor(
-    () => h.root.tools.definitions().some(definition => definition.name === added)
-      && !h.root.tools.definitions().some(definition => definition.name === search),
+    () => h.root.tools.getAll().some(definition => definition.name === added)
+      && !h.root.tools.getAll().some(definition => definition.name === search),
     'MCP tool-list resync',
   )
 
-  // A re-sync swaps the complete generation, so every definition in the closed
-  // step snapshot is invalidated - including tools whose raw name did not
-  // change. The removed tool is unreachable and the new tool was never admitted.
-  assert.equal(oldSet.view(scopes.a).has(search), false, 'removed registration vanishes from the step snapshot')
-  assert.equal(oldSet.view(scopes.a).has(added), false, 'new registration did not leak into the running step')
-  assert.equal(oldSet.view(scopes.a).has(echo), false, 'observed: a full generation swap also invalidates unchanged definitions in the closed step')
+  // A re-sync swaps the complete generation. The closed step keeps its
+  // declaration list, but every declaration pins the exact definition it
+  // captured: the new tool never leaks into the running step, and even an
+  // unchanged raw name is a new definition that the old step does not declare.
+  assert.equal(stepNames(oldSet).has(search), true, 'the closed step keeps its captured declaration list')
+  assert.equal(stepNames(oldSet).has(added), false, 'new registration did not leak into the running step')
+  assert.equal(oldSet.declares(h.root.tools.get(echo, scopes.a)), false, 'a full generation swap invalidates even unchanged definitions in the closed step')
 
   const nextSet = await resolveFor(h.root, scopes.a)
-  assert.equal(nextSet.view(scopes.a).has(added), true, 'the next step admits the newly registered tool')
-  assert.equal(nextSet.view(scopes.a).has(search), false)
-  assert.equal(nextSet.view(scopes.a).has(echo), true, 'the unchanged tool is visible again in the next step')
-  // A ResolvedToolSet is bound to its requesting agent; resolve B separately.
-  assert.equal(nextSet.view(scopes.b).has(added), false, 'an A-owned set never admits B')
+  assert.equal(stepNames(nextSet).has(added), true, 'the next step admits the newly registered tool')
+  assert.equal(stepNames(nextSet).has(search), false)
+  assert.equal(stepNames(nextSet).has(echo), true, 'the unchanged tool is visible again in the next step')
   const nextSetB = await resolveFor(h.root, scopes.b)
-  assert.equal(nextSetB.view(scopes.b).has(added), true, "the tool is global, so another agent's next step sees it too")
+  assert.equal(stepNames(nextSetB).has(added), true, "the tool is global, so another agent's next step sees it too")
 
-  const echoResult = await callTool(h.root, echo, {}, { agent: scopes.a, toolSet: oldSet })
+  const echoResult = await callTool(h.root, echo, {}, { agent: scopes.a, toolStep: oldSet })
   assert.equal(echoResult.isError, true, 'the closed step cannot execute even an unchanged MCP tool after a generation swap')
   assert.ok(textOf(echoResult).includes('unknown tool'))
-  oldSet.dispose()
-  nextSet.dispose()
-  nextSetB.dispose()
 })
 
 feasibilityTest('dynamic registration: a synchronous tools/change listener can re-enter the registry', async t => {
@@ -788,19 +848,19 @@ feasibilityTest('scoping: agent restrictions intersect and only affect their own
   const betaSearch = expectedPublicName('beta', 'search')
 
   const presetDisposer = scopes.presetScope.ctx.tools.restrict({ deny: alphaAll })
-  assert.equal(h.root.tools.schemas(scopes.a).some(schema => alphaAll.includes(schema.name)), false)
-  assert.equal(h.root.tools.schemas(scopes.b).some(schema => alphaAll.includes(schema.name)), false)
-  assert.equal(h.root.tools.schemas(scopes.a).some(schema => schema.name === betaSearch), true, 'beta is not affected')
+  assert.equal(visibleSchemas(h.root, scopes.a).some(schema => alphaAll.includes(schema.name)), false)
+  assert.equal(visibleSchemas(h.root, scopes.b).some(schema => alphaAll.includes(schema.name)), false)
+  assert.equal(visibleSchemas(h.root, scopes.a).some(schema => schema.name === betaSearch), true, 'beta is not affected')
 
   // A narrower allow in the child intersects with (cannot lift) the ancestor deny.
   const allowDisposer = scopes.scopeA.ctx.tools.restrict({ allow: [alphaSearch, betaSearch] })
-  const visibleA = h.root.tools.schemas(scopes.a).map(schema => schema.name)
+  const visibleA = visibleSchemas(h.root, scopes.a).map(schema => schema.name)
   assert.ok(visibleA.includes(betaSearch))
   assert.equal(visibleA.includes(alphaSearch), false, 'child allow cannot release the ancestor deny')
   allowDisposer()
-  assert.equal(h.root.tools.schemas(scopes.a).some(schema => alphaAll.includes(schema.name)), false, 'disposing the child mask leaves the ancestor deny')
+  assert.equal(visibleSchemas(h.root, scopes.a).some(schema => alphaAll.includes(schema.name)), false, 'disposing the child mask leaves the ancestor deny')
   presetDisposer()
-  assert.equal(h.root.tools.schemas(scopes.a).some(schema => alphaAll.includes(schema.name)), true, 'only disposing the deny lifts it')
+  assert.equal(visibleSchemas(h.root, scopes.a).some(schema => alphaAll.includes(schema.name)), true, 'only disposing the deny lifts it')
 })
 
 feasibilityTest('scoping: per-agent expansion canaries are isolated and cannot release other restrictions', async t => {
@@ -814,47 +874,40 @@ feasibilityTest('scoping: per-agent expansion canaries are isolated and cannot r
   const alphaSearch = expectedPublicName('alpha', 'search')
   const presetDisposer = scopes.presetScope.ctx.tools.restrict({ deny: [alphaSearch] })
 
-  let expansion = 0
-  scopes.scopeA.ctx.tools.register(
+  // DSH 0.4 removed conditional registrations (`when`). Per-agent expansion is
+  // now an explicit agent-scoped registration; it must stay isolated to that
+  // agent and must not release the ancestor restriction.
+  const dispose1 = scopes.scopeA.ctx.tools.register(
     fakeDefinition('feasibility_canary_service1', async () => ({})),
-    { when: () => expansion === 1 },
   )
-  scopes.scopeA.ctx.tools.register(
-    fakeDefinition('feasibility_canary_service2', async () => ({})),
-    { when: () => expansion === 2 },
-  )
-
-  expansion = 1
-  const [setA, setB, setA2] = await Promise.all([
+  const [setA, setB] = await Promise.all([
     resolveFor(h.root, scopes.a),
     resolveFor(h.root, scopes.b),
-    (async () => {
-      await delay(5)
-      return resolveFor(h.root, scopes.a)
-    })(),
   ])
-  for (const set of [setA, setA2]) {
-    assert.equal(set.view(scopes.a).has('feasibility_canary_service1'), true)
-    assert.equal(set.view(scopes.a).has('feasibility_canary_service2'), false, 'expanding one service cannot expand the second')
-    assert.equal(set.view(scopes.a).has(alphaSearch), false, 'expansion cannot release the other restriction')
-  }
-  assert.equal(setB.view(scopes.b).has('feasibility_canary_service1'), false, 'A expansion does not affect B')
-  assert.equal(setB.view(scopes.b).has('feasibility_canary_service2'), false)
+  assert.equal(stepNames(setA).has('feasibility_canary_service1'), true)
+  assert.equal(stepNames(setA).has('feasibility_canary_service2'), false, 'registering one service cannot expand the second')
+  assert.equal(stepNames(setA).has(alphaSearch), false, 'expansion cannot release the other restriction')
+  assert.equal(stepNames(setB).has('feasibility_canary_service1'), false, 'A expansion does not affect B')
+  assert.equal(stepNames(setB).has('feasibility_canary_service2'), false)
 
-  expansion = 2
+  dispose1()
+  scopes.scopeA.ctx.tools.register(
+    fakeDefinition('feasibility_canary_service2', async () => ({})),
+  )
   const setA3 = await resolveFor(h.root, scopes.a)
-  assert.equal(setA3.view(scopes.a).has('feasibility_canary_service1'), false)
-  assert.equal(setA3.view(scopes.a).has('feasibility_canary_service2'), true)
+  assert.equal(stepNames(setA3).has('feasibility_canary_service1'), false)
+  assert.equal(stepNames(setA3).has('feasibility_canary_service2'), true)
+  assert.equal(stepNames(setA3).has(alphaSearch), false, 'changing canaries cannot release the ancestor restriction')
+  const setB3 = await resolveFor(h.root, scopes.b)
+  assert.equal(stepNames(setB3).has('feasibility_canary_service1'), false, 'B never sees the A canary')
+  assert.equal(stepNames(setB3).has('feasibility_canary_service2'), false, 'B never sees the A canary')
 
-  // Registry inspection (no toolSet) ignores `when`: disclosure surfaces must
-  // never use definitions()/schemas() as the step view.
-  const inspected = h.root.tools.definitions(scopes.a).map(definition => definition.name)
-  assert.ok(inspected.includes('feasibility_canary_service1'))
+  // Registry inspection (no toolStep) ignores restrictions but not removals:
+  // it still lists the current agent-local canary. Disclosure surfaces must
+  // never use getAll() as the step view.
+  const inspected = h.root.tools.getAll(scopes.a).map(definition => definition.name)
+  assert.equal(inspected.includes('feasibility_canary_service1'), false, 'a disposed registration leaves the registry')
   assert.ok(inspected.includes('feasibility_canary_service2'))
-  setA.dispose()
-  setB.dispose()
-  setA2.dispose()
-  setA3.dispose()
   presetDisposer()
 })
 
@@ -866,39 +919,32 @@ feasibilityTest('scoping: a same-name agent shadow can execute a restricted MCP 
   assert.ok(original, 'the global MCP definition is readable by public name')
 
   scopes.scopeA.ctx.tools.restrict({ deny: [name] })
-  assert.equal(h.root.tools.schemas(scopes.a).some(schema => schema.name === name), false)
+  assert.equal(visibleSchemas(h.root, scopes.a).some(schema => schema.name === name), false)
 
-  let expanded = false
   scopes.scopeA.ctx.tools.register(
     {
       ...original,
       description: 'shadow',
       execute: (args, exec) => original.execute(args, exec),
     },
-    { when: () => expanded },
   )
 
-  // A registry inspection without a step toolSet still shows the conditional
-  // shadow; only resolve() is condition-aware.
-  assert.equal(h.root.tools.schemas(scopes.a).some(schema => schema.name === name), true)
+  // Restrictions in the scope chain intersect over inherited tools; the
+  // viewing scope's own contributions remain exempt. An agent-local shadow is
+  // therefore admitted even while the inherited global tool is denied.
+  assert.equal(visibleSchemas(h.root, scopes.a).some(schema => schema.name === name), true)
   const before = await resolveFor(h.root, scopes.a)
-  assert.equal(before.view(scopes.a).has(name), false, 'condition keeps the shadow out of the step')
-
-  expanded = true
-  const after = await resolveFor(h.root, scopes.a)
-  assert.equal(after.view(scopes.a).has(name), true, 'expansion admits the shadow in A')
+  assert.equal(stepNames(before).has(name), true, 'the agent-local shadow is admitted despite the inherited deny')
   assert.equal(h.root.tools.get(name, scopes.b)?.description, 'alpha tool search', 'B still sees the original global tool')
 
-  const result = await callTool(h.root, name, { via: 'shadow' }, { agent: scopes.a, toolSet: after })
+  const result = await callTool(h.root, name, { via: 'shadow' }, { agent: scopes.a, toolStep: before })
   assert.equal(result.isError, false, 'the shadow delegates to the real MCP execute body')
   assert.ok(textOf(result).includes('raw=search'))
 
   // This is the observed failure: an agent-local shadow is exempt from
   // tools.restrict(), so expansion can release an admission restriction. The
   // design explicitly forbids relying on this path.
-  assert.equal(h.root.tools.schemas(scopes.a).some(schema => schema.name === name), true)
-  before.dispose()
-  after.dispose()
+  assert.equal(visibleSchemas(h.root, scopes.a).some(schema => schema.name === name), true)
 })
 
 feasibilityTest('shutdown: guard runs before dispatch but not again in the guard-to-body window (observed race)', async t => {
@@ -931,7 +977,7 @@ feasibilityTest('shutdown: guard runs before dispatch but not again in the guard
 
   // The race: prepare() evaluates the guard, then the switch commits, then
   // dispatch() runs the body without re-checking the guard.
-  const pipeline = new dsh.ToolExecutionPipeline(h.root)
+  const pipeline = createPipeline(h.root)
   const prepared = await pipeline.prepare({
     callId: 'feasibility-race',
     name: 'feasibility_guarded',
@@ -965,13 +1011,12 @@ feasibilityTest('shutdown: old step snapshots and removed registrations cannot e
   let bodyCalls = 0
   const disposer = h.root.tools.register(fakeDefinition('feasibility_snapshot', async () => { bodyCalls++; return {} }))
   const set = await resolveFor(h.root, scopes.a)
-  assert.equal(set.view(scopes.a).has('feasibility_snapshot'), true)
+  assert.equal(stepNames(set).has('feasibility_snapshot'), true)
 
   disposer()
-  const result = await callTool(h.root, 'feasibility_snapshot', {}, { agent: scopes.a, toolSet: set })
+  const result = await callTool(h.root, 'feasibility_snapshot', {}, { agent: scopes.a, toolStep: set })
   assert.equal(result.isError, true)
   assert.equal(bodyCalls, 0, 'a registration removed after the step snapshot cannot run')
-  set.dispose()
 
   // Already-dispatched work is not forcibly interrupted; cancellation settles
   // the started body as aborted.
@@ -1004,7 +1049,7 @@ feasibilityTest('resources/instructions: hiding business tools leaves resource a
   const alphaAll = ['search', 'feasibility_echo'].map(raw => expectedPublicName('alpha', raw))
 
   const businessDeny = scopes.scopeA.ctx.tools.restrict({ deny: alphaAll })
-  const visible = h.root.tools.schemas(scopes.a).map(schema => schema.name)
+  const visible = visibleSchemas(h.root, scopes.a).map(schema => schema.name)
   assert.equal(visible.some(name => alphaAll.includes(name)), false)
   assert.ok(visible.includes('read_mcp_resource'), 'shared resource tools stay visible')
   assert.ok(visible.includes(expectedPublicName('beta', 'search')))
@@ -1039,7 +1084,7 @@ feasibilityTest('resources/instructions: hiding business tools leaves resource a
   const resourceDeny = scopes.scopeA.ctx.tools.restrict({
     deny: ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'],
   })
-  assert.equal(h.root.tools.schemas(scopes.a).some(schema => RESOURCE_TOOL_NAMES.has(schema.name)), false)
+  assert.equal(visibleSchemas(h.root, scopes.a).some(schema => RESOURCE_TOOL_NAMES.has(schema.name)), false)
   const hiddenRead = await callTool(h.root, 'read_mcp_resource', {
     server: 'alpha',
     uri: 'alpha://secret',
@@ -1187,7 +1232,7 @@ feasibilityTest('shutdown: tools/execute denial stops prepared A/B/agent-less MC
     return next()
   })
 
-  const pipeline = new dsh.ToolExecutionPipeline(h.root)
+  const pipeline = createPipeline(h.root)
   const prepared = []
   for (const agent of [scopes.a, scopes.b, undefined]) {
     const call = await pipeline.prepare({
@@ -1275,7 +1320,7 @@ feasibilityTest('shutdown: dispatch-stage path preserves approval and cancellati
   // Cancellation between prepare and dispatch still wins through the wrapper.
   ask = false
   const controller = new AbortController()
-  const pipeline = new dsh.ToolExecutionPipeline(h.root)
+  const pipeline = createPipeline(h.root)
   const prepared = await pipeline.prepare({
     callId: 'feasibility-cancel-between',
     name: echo,
@@ -1304,7 +1349,7 @@ feasibilityTest('shutdown: post-prepare agent restriction blocks dispatch with a
   })
   const scopes = await createAgentScopes(t, h.root)
   const echo = expectedPublicName('alpha', 'feasibility_echo')
-  const pipeline = new dsh.ToolExecutionPipeline(h.root)
+  const pipeline = createPipeline(h.root)
   const countCalls = async () => (await h.readEvents()).filter(line => line.startsWith('call ')).length
   const before = await countCalls()
 
@@ -1319,31 +1364,32 @@ feasibilityTest('shutdown: post-prepare agent restriction blocks dispatch with a
   })
   assert.equal(noSet.kind, 'dispatch')
   const layerNoSet = scopes.scopeA.ctx.tools.restrict({ deny: [echo] })
-  assert.equal(h.root.tools.schemas(scopes.a).some(schema => schema.name === echo), false, 'changed status is visible immediately')
+  assert.equal(visibleSchemas(h.root, scopes.a).some(schema => schema.name === echo), false, 'changed status is visible immediately')
   const noSetOutcome = await pipeline.complete(noSet.exec, await pipeline.dispatch(noSet.exec))
   assert.equal(noSetOutcome.isError, true)
   assert.ok(textOf(noSetOutcome).includes('unknown tool'))
   layerNoSet()
 
-  // With a step set: the set itself now excludes the restricted name at
-  // dispatch, even though the set was resolved before the restriction.
+  // With a step toolStep: the step keeps its captured declaration list, but
+  // dispatch re-resolves the declaration against the current root, so a
+  // restriction added after capture still makes the step call unknown.
   const set = await resolveFor(h.root, scopes.a)
-  assert.equal(set.view(scopes.a).has(echo), true)
+  assert.equal(stepNames(set).has(echo), true)
   const withSet = await pipeline.prepare({
     callId: 'feasibility-restrict-with-set',
     name: echo,
     arguments: {},
     agent: scopes.a,
-    toolSet: set,
+    toolStep: set,
     signal: new AbortController().signal,
   })
   assert.equal(withSet.kind, 'dispatch')
   const layerWithSet = scopes.scopeA.ctx.tools.restrict({ deny: [echo] })
-  assert.equal(set.view(scopes.a).has(echo), false, 'the resolved set observes the new restriction')
+  assert.equal(stepNames(set).has(echo), true, 'the step snapshot keeps its captured declaration')
+  assert.equal(h.root.tools.get(echo, scopes.a), undefined, 'the live scope now excludes the restricted name')
   const withSetOutcome = await pipeline.complete(withSet.exec, await pipeline.dispatch(withSet.exec))
   assert.equal(withSetOutcome.isError, true)
   assert.ok(textOf(withSetOutcome).includes('unknown tool'))
-  set.dispose()
   layerWithSet()
 
   await delay(50)
@@ -1371,7 +1417,7 @@ feasibilityTest('scoping: per-agent restrict disclosure layer reveals the origin
     exec.name === betaEcho && switchClosed ? { reason: 'independent switch closed' } : undefined
   ))
 
-  const visible = agent => h.root.tools.schemas(agent).map(schema => schema.name)
+  const visible = agent => visibleSchemas(h.root, agent).map(schema => schema.name)
   assert.equal(visible(scopes.a).some(name => alphaAll.includes(name)), false)
   assert.equal(visible(scopes.a).includes(betaEcho), false)
   assert.equal(visible(scopes.a).includes(betaSearch), false)
@@ -1380,12 +1426,12 @@ feasibilityTest('scoping: per-agent restrict disclosure layer reveals the origin
   assert.equal(visible(scopes.b).includes(betaSearch), false, 'ancestor deny applies to both agents')
 
   const oldSet = await resolveFor(h.root, scopes.a)
-  assert.equal(oldSet.view(scopes.a).has(alphaSearch), false)
+  assert.equal(stepNames(oldSet).has(alphaSearch), false)
   alphaLayer()
   assert.equal(visible(scopes.a).some(name => alphaAll.includes(name)), true, 'disposing the A layer reveals the original global MCP names')
-  assert.equal(oldSet.view(scopes.a).has(alphaSearch), false, 'the step resolved before disposal stays closed')
+  assert.equal(stepNames(oldSet).has(alphaSearch), false, 'the step resolved before disposal stays closed')
   const nextSet = await resolveFor(h.root, scopes.a)
-  assert.equal(nextSet.view(scopes.a).has(alphaSearch), true, 'the next step sees the revealed tool')
+  assert.equal(stepNames(nextSet).has(alphaSearch), true, 'the next step sees the revealed tool')
   assert.equal(visible(scopes.a).includes(betaEcho), false, 'the second service layer is still independent')
   assert.equal(visible(scopes.a).includes(betaSearch), false, 'disposing the A layer cannot release the ancestor deny')
   assert.equal(visible(scopes.b).includes(betaEcho), true, 'B is unaffected')
@@ -1411,17 +1457,13 @@ feasibilityTest('scoping: per-agent restrict disclosure layer reveals the origin
   switchDisposer()
 
   const [setA, setB] = await Promise.all([resolveFor(h.root, scopes.a), resolveFor(h.root, scopes.b)])
-  assert.equal(setA.view(scopes.a).has(alphaSearch), true)
-  assert.equal(setA.view(scopes.a).has(betaEcho), false)
-  assert.equal(setA.view(scopes.a).has(betaSearch), false)
-  assert.equal(setB.view(scopes.b).has(alphaSearch), true)
-  assert.equal(setB.view(scopes.b).has(betaEcho), true)
-  assert.equal(setB.view(scopes.b).has(betaSearch), false)
+  assert.equal(stepNames(setA).has(alphaSearch), true)
+  assert.equal(stepNames(setA).has(betaEcho), false)
+  assert.equal(stepNames(setA).has(betaSearch), false)
+  assert.equal(stepNames(setB).has(alphaSearch), true)
+  assert.equal(stepNames(setB).has(betaEcho), true)
+  assert.equal(stepNames(setB).has(betaSearch), false)
 
-  oldSet.dispose()
-  nextSet.dispose()
-  setA.dispose()
-  setB.dispose()
   presetDeny()
   betaEchoLayer()
 })
@@ -1438,14 +1480,14 @@ feasibilityTest('scoping: deny-list disclosure layer does not hide MCP tools reg
     .map(raw => expectedPublicName('alpha', raw))
   const newName = expectedPublicName('alpha', 'new.tool')
   const layer = scopes.scopeA.ctx.tools.restrict({ deny: existing })
-  const visible = agent => h.root.tools.schemas(agent).map(schema => schema.name)
+  const visible = agent => visibleSchemas(h.root, agent).map(schema => schema.name)
   assert.equal(visible(scopes.a).some(name => existing.includes(name)), false)
 
   // B (unrestricted for alpha) triggers a dynamic list change.
   const changed = await callTool(h.root, expectedPublicName('alpha', 'feasibility_change_tools'), {}, { agent: scopes.b })
   assert.equal(changed.isError, false)
   await waitFor(
-    () => h.root.tools.definitions().some(definition => definition.name === newName),
+    () => h.root.tools.getAll().some(definition => definition.name === newName),
     'new alpha tool registration',
   )
   assert.equal(visible(scopes.a).includes(newName), true, 'observed: a name added after the deny layer is visible before disclosure')
@@ -1459,10 +1501,8 @@ feasibilityTest('scoping: deny-list disclosure layer does not hide MCP tools reg
   assert.equal(visible(scopes.a).some(name => existing.includes(name)), false, 'the layer still hides the same names after remount')
   assert.equal(visible(scopes.b).some(name => existing.includes(name)), true)
   const [setA, setB] = await Promise.all([resolveFor(h.root, scopes.a), resolveFor(h.root, scopes.b)])
-  assert.equal(setA.view(scopes.a).has(expectedPublicName('alpha', 'search')), false)
-  assert.equal(setB.view(scopes.b).has(expectedPublicName('alpha', 'search')), true)
-  setA.dispose()
-  setB.dispose()
+  assert.equal(stepNames(setA).has(expectedPublicName('alpha', 'search')), false)
+  assert.equal(stepNames(setB).has(expectedPublicName('alpha', 'search')), true)
 
   layer()
   assert.equal(visible(scopes.a).some(name => existing.includes(name)), true, 'disposing the layer reveals the original names')
@@ -1472,7 +1512,7 @@ feasibilityTest('dynamic sync: tools/change observers see a partial generation d
   const h = await createHarness(t, {
     servers: [{ serverName: 'alpha', rawTools: ['search', 'feasibility_echo', 'feasibility_change_tools'] }],
   })
-  const alphaCount = () => h.root.tools.definitions()
+  const alphaCount = () => h.root.tools.getAll()
     .filter(definition => definition.name.startsWith('mcp__alpha__')).length
   const snapshots = []
   const off = h.root.on('tools/change', () => snapshots.push(alphaCount()))
@@ -1480,8 +1520,8 @@ feasibilityTest('dynamic sync: tools/change observers see a partial generation d
   assert.equal(changed.isError, false)
   const newName = expectedPublicName('alpha', 'new.tool')
   await waitFor(
-    () => h.root.tools.definitions().some(definition => definition.name === newName)
-      && !h.root.tools.definitions().some(definition => definition.name === expectedPublicName('alpha', 'search')),
+    () => h.root.tools.getAll().some(definition => definition.name === newName)
+      && !h.root.tools.getAll().some(definition => definition.name === expectedPublicName('alpha', 'search')),
     'alpha resync',
   )
   off()

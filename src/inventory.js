@@ -377,7 +377,19 @@ export function collectWorkspaces(ctx) {
     list = []
   }
   for (const workspace of list) {
-    const path = typeof workspace?.path === 'string' ? workspace.path : ''
+    // DSH 0.2/0.3 expose Workspace.path directly; DSH 0.4 removed it and
+    // exposes the directory through the workspace's default environment.
+    let path = typeof workspace?.path === 'string' ? workspace.path : ''
+    if (path.length === 0 && typeof workspace?.defaultEnvironmentId === 'string') {
+      try {
+        const environments = registry?.environments
+        if (typeof environments?.mainDirectory === 'function') {
+          path = environments.mainDirectory(workspace.defaultEnvironmentId)
+        }
+      } catch {
+        path = ''
+      }
+    }
     if (path.length === 0) continue
     const name = typeof workspace.title === 'string' && workspace.title.length > 0 ? workspace.title : path
     byPath.set(path, { id: typeof workspace.id === 'string' ? workspace.id : path, name, path })

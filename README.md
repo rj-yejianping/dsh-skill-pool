@@ -182,6 +182,12 @@ plugin_manager(action: "install_bundle", target: "/path/to/dsh-skill-pool-0.5.4.
 > 不要用 `link:` / 软链安装：Host 在 profile 目录下按 importer 路径做包解析，
 > 软链会让 `@deepseek-ai/dsh-tools` 解析到 profile 之外而启动失败（`ERR_MODULE_NOT_FOUND`）。
 
+**兼容性**：DSH `0.4.x` 可用（从 `0.4.0-rc.1` 起）。`package.json` 用 `engines.dsh`
+声明支持范围 `^0.4.0-rc.1`（等价于 `>=0.4.0-rc.1 <0.5.0-0`）；存在 `engines.dsh` 时
+DSH 只按它判定兼容性，`peerDependencies` 不再参与判定。0.7.6 起读取工作区目录时优先
+使用 DSH 0.4 的 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)`
+（DSH 0.4 移除了 `Workspace.path`），并保留旧版 `workspace.path` 回退；旧版 DSH 请继续使用 0.7.5。
+
 配置项（`cordis.patch.yml` 的 `config`）：`file`（状态文件路径）、
 `enabled`（插件级总开关）。插件级 `enabled=false` 是刻意的"不门控"：此时状态文件损坏不会阻止新 Agent
 创建（面板与状态工具仍会报告文件错误）。
@@ -562,16 +568,17 @@ token or latency savings; its probes verify behaviour only.
 ## MCP 可行性验证（发布门禁）
 
 MCP 工具披露、渐进注入与逐接口开关所依赖的宿主能力**不由普通单测证明**。普通套件
-（`npm test`，319 个可移植测试）不需要安装 DSH；两个宿主探针直接驱动**已安装**的 DSH
-（默认 `/opt/dsh/lib/node_modules/@deepseek-ai/dsh`，**硬性要求 `0.2.2-rc.3`**；可用
-`DSH_FEASIBILITY_ROOT` 指向别的安装树）：
+（`npm test`，343 个测试，其中 15 个源码下载链用例需要本机 `git`，缺失时自动跳过）不需要安装 DSH；
+两个宿主探针直接驱动**已安装**的 DSH（默认 `/opt/dsh/lib/node_modules/@deepseek-ai/dsh`，
+找不到时回退到 `/usr/local/lib/node_modules/@deepseek-ai/dsh`；当前按
+`0.4.0-rc.1` 校验，可用 `DSH_FEASIBILITY_ROOT` 指向别的安装树）：
 
 - `test/mcp-feasibility.probe.mjs`：21 项 MCP 身份/作用域/关机/披露通道能力；
 - `test/mcp-progressive.probe.mjs`：8 项渐进注入/逐接口/guard/动态注册/重连/重载行为。
 
 | 命令 | 作用 | 结果 |
 |---|---|---|
-| `npm test` | 可移植单测，**不含**宿主探针 | 251/251；不代表宿主能力已验证 |
+| `npm test` | 可移植单测，**不含**宿主探针 | 无 git 环境 327 通过、16 跳过；不代表宿主能力已验证 |
 | `npm run test:lifecycle` | `index.js` 生命周期/恢复探针（需要已安装 DSH） | 当前环境 10/10；不是宿主能力门禁 |
 | `npm run test:naming` | 真实 `publicToolName` 命名/歧义探针（需要已安装 DSH） | 当前环境 1/1；不是宿主能力门禁 |
 | `npm run test:restrict` | 真实 `tools.restrict` 注册/交集/卸载/重注册探针（需要已安装 DSH） | 当前环境 1/1；不是宿主能力门禁 |
@@ -582,7 +589,7 @@ MCP 工具披露、渐进注入与逐接口开关所依赖的宿主能力**不�
 | `npm run verify:progressive` | **渐进披露能力的强制门禁**（同一 Node 包装器） | 缺失、版本不符或任一探针失败均非零退出 |
 
 > `test:feasibility` / `test:progressive` 的绿色或跳过**不能**当成能力证据。发布前必须运行
-> `npm run verify:feasibility` 与 `npm run verify:progressive`；通过分别表示 21/21 与 7/7 在当前安装的
+> `npm run verify:feasibility` 与 `npm run verify:progressive`；通过分别表示 21/21 与 8/8 在当前安装的
 > 真实运行时通过。可行性探针里包含刻意固定 **OBSERVED FAIL** 的检查：它们通过只说明已知缺陷仍可复现，
 > 不代表该能力可用。渐进探针不声称“新注册的 Schema 从未出现”：动态注册检查明确记录窗口并验证
 > 直接调用被 guard 拒绝。实测结论与未测项见 `docs/mcp-feasibility-results.md`。

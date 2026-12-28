@@ -9,11 +9,14 @@
  */
 
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+
+const hasGit = spawnSync('git', ['--version'], { stdio: 'ignore' }).status === 0
+const gitTest = hasGit ? test : test.skip
 
 import {
   configureLibrary,
@@ -94,7 +97,7 @@ function sourceRecord(fixture, id, subdir, overrides = {}) {
   }
 }
 
-test('several sub-directories of one repository come from a single clone', async (t) => {
+gitTest('several sub-directories of one repository come from a single clone', async (t) => {
   const fixture = await makeFixtureRepo(t)
   const workDir = await mkdtemp(join(tmpdir(), 'rp-chain-work-'))
   t.after(() => rm(workDir, { recursive: true, force: true }))
@@ -113,7 +116,7 @@ test('several sub-directories of one repository come from a single clone', async
   ], 'the payload outside the requested directories must not be checked out')
 })
 
-test('the full clone fallback materialises the whole tree', async (t) => {
+gitTest('the full clone fallback materialises the whole tree', async (t) => {
   const fixture = await makeFixtureRepo(t)
   const workDir = await mkdtemp(join(tmpdir(), 'rp-chain-work-'))
   t.after(() => rm(workDir, { recursive: true, force: true }))
@@ -128,7 +131,7 @@ test('the full clone fallback materialises the whole tree', async (t) => {
   ])
 })
 
-test('a total failure reports every stage of the chain, not just the last timeout', async (t) => {
+gitTest('a total failure reports every stage of the chain, not just the last timeout', async (t) => {
   const fixture = await makeFixtureRepo(t)
   configureLibrary({ retryDelayMs: 0 })
   t.after(() => configureLibrary({ retryDelayMs: 2_000 }))
@@ -151,7 +154,7 @@ test('a total failure reports every stage of the chain, not just the last timeou
   )
 })
 
-test('a missing sub-directory stops the chain instead of trying another transport', async (t) => {
+gitTest('a missing sub-directory stops the chain instead of trying another transport', async (t) => {
   const fixture = await makeFixtureRepo(t)
 
   await assert.rejects(
@@ -166,7 +169,7 @@ test('a missing sub-directory stops the chain instead of trying another transpor
   )
 })
 
-test('a tolerant download reports the missing directory instead of failing', async (t) => {
+gitTest('a tolerant download reports the missing directory instead of failing', async (t) => {
   const fixture = await makeFixtureRepo(t)
 
   const result = await downloadRepo({
@@ -181,7 +184,7 @@ test('a tolerant download reports the missing directory instead of failing', asy
   assert.deepEqual(await listFiles(result.extractDir), ['repo/skills/alpha/SKILL.md'])
 })
 
-test('installSourceFromTree installs the named sub-directory only', async (t) => {
+gitTest('installSourceFromTree installs the named sub-directory only', async (t) => {
   const fixture = await makeFixtureRepo(t)
   const extractDir = await mkdtemp(join(tmpdir(), 'rp-chain-tree-'))
   const root = await mkdtemp(join(tmpdir(), 'rp-chain-library-'))
@@ -202,7 +205,7 @@ test('installSourceFromTree installs the named sub-directory only', async (t) =>
   assert.deepEqual(await readdir(join(root, 'beta')), ['SKILL.md'])
 })
 
-test('a missing sub-directory is named instead of surfacing a bare ENOENT', async (t) => {
+gitTest('a missing sub-directory is named instead of surfacing a bare ENOENT', async (t) => {
   const fixture = await makeFixtureRepo(t)
   const extractDir = await mkdtemp(join(tmpdir(), 'rp-chain-tree-'))
   const root = await mkdtemp(join(tmpdir(), 'rp-chain-library-'))
@@ -222,7 +225,7 @@ test('a missing sub-directory is named instead of surfacing a bare ENOENT', asyn
   )
 })
 
-test('groupGitSources puts one repository and branch on one clone', async (t) => {
+gitTest('groupGitSources puts one repository and branch on one clone', async (t) => {
   const fixture = await makeFixtureRepo(t)
   const alpha = sourceRecord(fixture, 'src_a', 'skills/alpha')
   const beta = sourceRecord(fixture, 'src_b', 'skills/beta')

@@ -1,6 +1,6 @@
 {
   "name": "dsh-skill-pool",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "type": "module",
   "description": "One pool for all your DSH skills: import from files, ZIP, GitHub or GitLab, then scope each skill to Agent modes and workspaces from the Settings panel — no code editing required.",
   "license": "MIT",
@@ -65,6 +65,9 @@
         "@deepseek-ai/dsh-client-ui-settings"
       ]
     }
+  },
+  "engines": {
+    "dsh": "^0.4.0-rc.1"
   },
   "publishConfig": {
     "access": "public"

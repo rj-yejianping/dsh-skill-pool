@@ -111,6 +111,7 @@ async function mount({ file, enabled = true, liveAgents = [], progressive = fals
   const handlers = new Map()
   const tools = []
   const registrations = []
+  const included = []
   const guards = []
   const warnings = []
   const cleanups = []
@@ -122,6 +123,13 @@ async function mount({ file, enabled = true, liveAgents = [], progressive = fals
         tools.push(definition)
         const entry = { name: definition?.name, when: options?.when, disposed: false }
         registrations.push(entry)
+        return () => {
+          entry.disposed = true
+        }
+      },
+      include(registry) {
+        const entry = { registry, disposed: false }
+        included.push(entry)
         return () => {
           entry.disposed = true
         }
@@ -202,6 +210,7 @@ async function mount({ file, enabled = true, liveAgents = [], progressive = fals
     handlers,
     tools,
     registrations,
+    included,
     guards,
     warnings,
     injects,
@@ -338,21 +347,20 @@ test('startup publishes a discover entry per progressive service, gated by the A
     await writeFile(file, JSON.stringify(progressiveState()), 'utf8')
     const mounted = await mount({ file, progressive: true })
     try {
-      await waitFor(() => mounted.registrations.some((entry) => entry.name === 'kb_discover'))
-      const discover = mounted.registrations.find((entry) => entry.name === 'kb_discover')
-      assert.equal(typeof discover.when, 'function')
-      // The entry is global; before an activation record exists it must stay
-      // invisible instead of guessing what the pool holds.
+      await waitFor(() => mounted.included[0]?.registry.get('kb_discover') !== undefined)
+      const registry = mounted.included[0].registry
+      // The entry lives in the Agent-scoped registry; before an activation
+      // record exists it must stay invisible instead of guessing what the pool holds.
       const early = makeAgent()
-      assert.equal(discover.when({ agent: early }), false)
+      assert.equal(registry.get('kb_discover', early), undefined)
       await mounted.handlers.get('agent/created')({ agent: early })
-      assert.equal(discover.when({ agent: early }), true)
+      assert.equal(registry.get('kb_discover', early)?.name, 'kb_discover')
 
-      const definition = mounted.tools.find((tool) => tool.name === 'kb_discover')
+      const definition = registry.get('kb_discover')
       assert.equal(typeof definition?.execute, 'function')
       assert.match(definition.description, /"kb"/)
       // Registering the discover entry did not disturb the status tool.
-      assert.equal(mounted.registrations.find((entry) => entry.name === 'resource_pool_status').when, undefined)
+      assert.ok(mounted.tools.find((tool) => tool.name === 'resource_pool_status'))
     } finally {
       await mounted.dispose()
     }
@@ -369,11 +377,11 @@ test('the profile master switch registers no discover entry and gates no Agent',
     const mounted = await mount({ file, enabled: false, progressive: true })
     try {
       await settle()
-      assert.equal(mounted.registrations.some((entry) => entry.name === 'kb_discover'), false)
+      assert.equal(mounted.included[0]?.registry.get('kb_discover'), undefined)
       const agent = makeAgent()
       await mounted.handlers.get('agent/created')({ agent })
       assert.equal(agent.restrictions.length, 0)
-      assert.equal(mounted.registrations.some((entry) => entry.name === 'kb_discover'), false)
+      assert.equal(mounted.included[0]?.registry.get('kb_discover'), undefined)
     } finally {
       await mounted.dispose()
     }
@@ -392,7 +400,7 @@ test('without the global guard no discover entry is offered and the service inje
       await settle()
       // Progressive without a dispatch-time backstop would hide a schema it
       // cannot refuse, so the whole load degrades to full injection.
-      assert.equal(mounted.registrations.some((entry) => entry.name === 'kb_discover'), false)
+      assert.equal(mounted.included[0]?.registry.get('kb_discover'), undefined)
       assert.equal(
         mounted.warnings.some((line) => line.includes('global MCP guard unavailable')),
         true,
@@ -416,21 +424,23 @@ test('unload releases the discover entry, the global guard and the Agent layers'
     const agent = makeAgent()
     const mounted = await mount({ file, progressive: true, liveAgents: [agent] })
     try {
-      await waitFor(() => mounted.registrations.some((entry) => entry.name === 'kb_discover'))
-      const discover = mounted.registrations.find((entry) => entry.name === 'kb_discover')
+      await waitFor(() => mounted.included[0]?.registry.get('kb_discover') !== undefined)
+      const registry = mounted.included[0].registry
+      const definition = registry.get('kb_discover')
       const guard = mounted.guards[0]
       assert.equal(typeof guard?.rule, 'function')
       await mounted.handlers.get('agent/created')({ agent })
       assert.deepEqual(agent.restrictions.at(-1)?.deny, ['mcp__kb__search'])
-      assert.equal(discover.when({ agent }), true)
+      assert.equal(registry.get('kb_discover', agent)?.name, 'kb_discover')
 
       await mounted.dispose()
 
-      assert.equal(discover.disposed, true)
+      assert.equal(registry.get('kb_discover'), undefined)
+      assert.equal(mounted.included[0].disposed, true)
       assert.equal(guard.disposed, true)
       assert.equal(agent.restrictions.every((entry) => entry.disposed), true)
-      // The record is gone with the plugin: the entry cannot be reached anymore.
-      assert.equal(discover.when({ agent }), false)
+      // The record is gone with the plugin: the definition is no longer exposed.
+      assert.equal(typeof definition?.execute, 'function')
     } finally {
       await mounted.dispose()
     }
@@ -448,10 +458,10 @@ test('a committed panel save re-applies live Agents before reconciling discover'
     const mounted = await mount({ file, liveAgents: [live], progressive: true })
     try {
       await mounted.handlers.get('agent/created')({ agent: live })
-      assert.equal(mounted.registrations.some((entry) => entry.name === 'kb_discover'), false)
+      assert.equal(mounted.included[0]?.registry.get('kb_discover'), undefined)
 
       const response = await mounted.panel('POST', '/mcp/config', { server: 'kb', disclosure: 'progressive' })
-      assert.equal(response.status, 200)
+      assert.equal(response.status, 200, JSON.stringify(response.payload))
       assert.equal(response.payload.ok, true)
       assert.equal(response.payload.state.mcp.kb.disclosure, 'progressive')
       // No degraded re-apply, so the panel receives no warning.
@@ -461,9 +471,7 @@ test('a committed panel save re-applies live Agents before reconciling discover'
       assert.deepEqual(live.restrictions.at(-1)?.deny, ['mcp__kb__search'])
       // ... and the discover registry was reconciled before the response: the
       // registration exists synchronously here and answers from the new record.
-      const discover = mounted.registrations.find((entry) => entry.name === 'kb_discover')
-      assert.equal(typeof discover?.when, 'function')
-      assert.equal(discover.when({ agent: live }), true)
+      assert.equal(mounted.included[0]?.registry.get('kb_discover', live)?.name, 'kb_discover')
     } finally {
       await mounted.dispose()
     }
@@ -476,6 +484,8 @@ test('a discover sync that cannot read the document never fails the panel save',
   const dir = await mkdtemp(join(tmpdir(), 'skill-pool-index-probe-'))
   const file = join(dir, 'state.json')
   const live = makeAgent()
+  let listCalls = 0
+  let corruptOnNextList = false
   try {
     await writeFile(file, JSON.stringify(progressiveState({ disclosure: 'full' })), 'utf8')
     // Corrupt the document exactly inside the re-apply that follows a commit, so
@@ -484,15 +494,22 @@ test('a discover sync that cannot read the document never fails the panel save',
       file,
       liveAgents: [live],
       progressive: true,
-      beforeList: () => writeFileSync(file, '{"version":4,"mcp":'),
+      beforeList: () => {
+        listCalls += 1
+        if (corruptOnNextList) writeFileSync(file, '{"version":4,"mcp":')
+      },
     })
     try {
       await mounted.handlers.get('agent/created')({ agent: live })
+      // Let the startup re-apply finish its own list() pass before arming the
+      // corruption, so it can only strike the re-apply triggered by the save.
+      await waitFor(() => listCalls >= 1)
+      corruptOnNextList = true
       const response = await mounted.panel('POST', '/mcp/config', { server: 'kb', description: '知识库' })
       // The state was committed; the failed discover sync is logged, not thrown,
       // and the re-apply result still reaches the panel with its structured code:
       // the document is unreadable, so the fixture produces the conservative deny.
-      assert.equal(response.status, 200)
+      assert.equal(response.status, 200, JSON.stringify(response.payload))
       assert.equal(response.payload.ok, true)
       assert.equal(response.payload.warning?.code, 'resource-pool/activation-conservative')
       assert.equal(response.payload.warning?.conservative, 1)
@@ -501,7 +518,7 @@ test('a discover sync that cannot read the document never fails the panel save',
         mounted.warnings.some((line) => line.includes('discover registry sync failed')),
         true,
       )
-      assert.equal(mounted.registrations.some((entry) => entry.name === 'kb_discover'), false)
+      assert.equal(mounted.included[0]?.registry.get('kb_discover'), undefined)
     } finally {
       await mounted.dispose()
     }

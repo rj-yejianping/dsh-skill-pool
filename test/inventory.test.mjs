@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { collectMcpServers, collectModes, collectModesAsync } from '../src/inventory.js'
+import { collectMcpServers, collectModes, collectModesAsync, collectWorkspaces } from '../src/inventory.js'
 
 /** Minimal plugin context stub for the mode collectors. */
 function context() {
@@ -48,4 +48,42 @@ test('collectMcpServers does not attribute an ambiguous public name to a server 
   const alpha = rows.find((row) => row.serverName === 'alpha')
   assert.deepEqual(alpha.tools, ['mcp__alpha__search'])
   assert.equal(alpha.toolCount, 1)
+})
+
+test('collectWorkspaces keeps the legacy Workspace.path shape', () => {
+  const ctx = {
+    get: (name) => (name === 'workspaceRegistry' ? {
+      list: () => [{ id: 'ws-1', title: 'Legacy', path: '/workspace/legacy' }],
+    } : undefined),
+  }
+  assert.deepEqual(collectWorkspaces(ctx), [{ id: 'ws-1', name: 'Legacy', path: '/workspace/legacy' }])
+})
+
+test('collectWorkspaces resolves DSH 0.4 workspaces through their default environment', () => {
+  const registry = {
+    list: () => [{ id: 'ws-2', title: 'Modern', defaultEnvironmentId: 'env-2' }],
+    environments: {
+      mainDirectory: (id) => {
+        assert.equal(id, 'env-2')
+        return '/workspace/modern'
+      },
+    },
+  }
+  const ctx = {
+    get: (name) => (name === 'workspaceRegistry' ? registry : undefined),
+  }
+  assert.deepEqual(collectWorkspaces(ctx), [{ id: 'ws-2', name: 'Modern', path: '/workspace/modern' }])
+})
+
+test('collectWorkspaces skips a 0.4 workspace whose environment cannot be resolved', () => {
+  const registry = {
+    list: () => [{ id: 'ws-3', title: 'Broken', defaultEnvironmentId: 'env-missing' }],
+    environments: {
+      mainDirectory: () => { throw new Error('unknown environment') },
+    },
+  }
+  const ctx = {
+    get: (name) => (name === 'workspaceRegistry' ? registry : undefined),
+  }
+  assert.deepEqual(collectWorkspaces(ctx), [])
 })

@@ -28,7 +28,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -38,9 +38,25 @@ import test from 'node:test'
 import { normalizeState } from '../src/store.js'
 
 const REPOSITORY_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
-const DSH_ROOT = process.env.DSH_FEASIBILITY_ROOT ?? '/opt/dsh/lib/node_modules/@deepseek-ai/dsh'
 /** Version the host-bound evidence in this repository was produced against. */
-const DSH_VERSION = '0.2.2-rc.3'
+const DSH_VERSION = '0.4.0-rc.1'
+/** Prefer an explicit root, then the traditional /opt install, then npm -g. */
+function resolveDshRoot() {
+  const candidates = [
+    process.env.DSH_FEASIBILITY_ROOT,
+    '/opt/dsh/lib/node_modules/@deepseek-ai/dsh',
+    '/usr/local/lib/node_modules/@deepseek-ai/dsh',
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    const manifest = join(candidate, 'package.json')
+    if (!existsSync(manifest)) continue
+    try {
+      if (JSON.parse(readFileSync(manifest, 'utf8')).version === DSH_VERSION) return candidate
+    } catch { /* keep looking */ }
+  }
+  return candidates[0]
+}
+const DSH_ROOT = resolveDshRoot()
 /** Required mode makes an absent host runtime fail the command instead of skipping. */
 const REQUIRE_HOST = process.env.DSH_FEASIBILITY_REQUIRED === '1'
 
@@ -249,25 +265,30 @@ async function loadDsh() {
     throw new Error(`expected installed DSH ${DSH_VERSION}, found ${String(pkg.version)} at ${DSH_ROOT}`)
   }
   const load = (id) => import(pathToFileURL(join(DSH_ROOT, 'node_modules', id)).href)
-  const [cordis, scope, systemPrompt, tools, native, client, resources] = await Promise.all([
+  const [cordis, scope, systemPrompt, tools, pipeline, native, client, resources] = await Promise.all([
     load('@deepseek-ai/cordis/lib/index.js'),
     load('@deepseek-ai/dsh-scope/lib/index.js'),
     load('@deepseek-ai/dsh-system-prompt/lib/index.js'),
     load('@deepseek-ai/dsh-tools/lib/index.js'),
-    load('@deepseek-ai/dsh-tool-executor-native/lib/index.js'),
+    load('@deepseek-ai/dsh-tools/lib/pipeline.js'),
+    load('@deepseek-ai/dsh-tool-registry-native/lib/index.js'),
     load('@deepseek-ai/dsh-mcp-client/lib/index.js'),
     load('@deepseek-ai/dsh-mcp-resources/lib/index.js'),
   ])
   return {
     version: pkg.version,
     Context: cordis.Context,
+    Service: cordis.Service,
     createScope: scope.createScope,
     scopeOf: scope.scopeOf,
     SystemPrompt: systemPrompt.default,
     renderPrompt: systemPrompt.renderPrompt,
     ToolsService: tools.default,
+    ToolStep: pipeline.ToolStep,
+    projectToolSchema: tools.projectToolSchema,
     NativeExecutor: native,
     McpClient: client,
+    McpClientHost: client.McpClientHost,
     McpResources: resources.default,
   }
 }
@@ -342,9 +363,9 @@ function textOf(result) {
     .join('\n')
 }
 
-/** Sorted model-facing names of one resolved step. */
-function namesOf(set, agent) {
-  return [...set.view(agent).keys()].sort()
+/** Sorted model-facing names of one captured ToolStep. */
+function namesOf(set) {
+  return set.declarations.map((definition) => definition.name).sort()
 }
 
 /**
@@ -364,21 +385,33 @@ async function createHarness(t, { disclosure, registerAgents = false }) {
   await writeFile(serverFile, FIXTURE_SOURCE, { mode: 0o600 })
 
   const root = new dsh.Context()
+  // DSH 0.4's SystemPrompt injects sessionProjections; this probe exercises
+  // tool visibility, so a registration-only stub is enough to activate it.
+  class ProbeSessionProjections extends dsh.Service {
+    constructor(ctx) {
+      super(ctx, 'sessionProjections')
+    }
+    async register() {
+      return { stateOf: () => undefined, readerFor: () => () => undefined, dispose: async () => {} }
+    }
+  }
+  await root.plugin(ProbeSessionProjections)
   await root.plugin(dsh.SystemPrompt)
   await root.plugin(dsh.ToolsService)
   await root.plugin(dsh.NativeExecutor)
   await root.plugin(dsh.McpResources)
+  const host = new dsh.McpClientHost(root)
 
   const statuses = new Map()
   for (const server of SERVERS) {
-    const fiber = await root.plugin(dsh.McpClient, clientConfig(server, serverFile, dir))
-    const status = dsh.McpClient.connectionStatusOf(fiber)
+    const config = host.validate(clientConfig(server, serverFile, dir), ['probe', server])
+    const status = await host.mount(config).ready
     assert.ok(status, `mcp-client(${server}) exposes a connection status handle`)
     statuses.set(server, status)
   }
   await waitFor(
     () => [...statuses.values()].every((status) => status.current().state === 'connected')
-      && root.tools.definitions().filter((definition) => definition.name.startsWith('mcp__')).length
+      && root.tools.getAll().filter((definition) => definition.name.startsWith('mcp__')).length
         === SERVERS.length * RAW_TOOLS.length,
     'both fixture servers to connect and register their initial tools',
   )
@@ -423,16 +456,7 @@ async function createHarness(t, { disclosure, registerAgents = false }) {
     })
   }
 
-  const liveSets = new Set()
-  const resolveFor = async (agent) => {
-    const set = await root.tools.resolve({
-      agent,
-      modelSelection: { provider: 'progressive-probe', model: 'fixture-model' },
-      signal: new AbortController().signal,
-    })
-    liveSets.add(set)
-    return set
-  }
+  const resolveFor = (agent) => dsh.ToolStep.capture(root.tools, agent)
 
   const harness = {
     root,
@@ -449,15 +473,13 @@ async function createHarness(t, { disclosure, registerAgents = false }) {
     /** Resolve, read the names and release the snapshot immediately. */
     async stepNames(agent) {
       const { set, names } = await harness.step(agent)
-      set.dispose()
-      liveSets.delete(set)
       return names
     },
-    async call(name, args = {}, { agent, toolSet } = {}) {
+    async call(name, args = {}, { agent, toolStep } = {}) {
       const batch = await root.tools.execute({
         signal: new AbortController().signal,
         ...(agent === undefined ? {} : { agent }),
-        ...(toolSet === undefined ? {} : { toolSet }),
+        ...(toolStep === undefined ? {} : { toolStep }),
         calls: [{
           type: 'tool-call',
           id: `progressive-call-${++callCounter}`,
@@ -521,9 +543,6 @@ async function createHarness(t, { disclosure, registerAgents = false }) {
       return fiber
     },
     async dispose() {
-      for (const set of liveSets) {
-        try { set.dispose() } catch { /* already disposed */ }
-      }
       for (const fiber of pluginFibers.splice(0).reverse()) {
         try { await fiber.dispose() } catch { /* a failed mount may already be gone */ }
       }
@@ -553,12 +572,12 @@ hostTest('environment: the installed DSH host and the package under test are the
   assert.equal(typeof dsh.createScope, 'function')
   assert.equal(typeof dsh.ToolsService, 'function')
   assert.equal(typeof dsh.McpClient.apply, 'function')
-  assert.equal(typeof dsh.McpClient.connectionStatusOf, 'function')
+  assert.equal(typeof dsh.McpClientHost, 'function')
   assert.notEqual(dsh.NativeExecutor, undefined, 'the native executor module is loadable')
 
   const packageJson = JSON.parse(await readFile(join(REPOSITORY_ROOT, 'package.json'), 'utf8'))
   assert.equal(packageJson.name, 'dsh-skill-pool')
-  assert.equal(packageJson.version, '0.5.0', 'the progressive release is 0.5.0')
+  assert.equal(packageJson.version, '0.7.6')
 })
 
 hostTest('progressive: the initial model step offers only the discover entries, not the business tools', async (t) => {
@@ -568,8 +587,6 @@ hostTest('progressive: the initial model step offers only the discover entries, 
 
   const stepA = await h.step(a)
   const stepB = await h.step(b)
-  t.after(() => stepA.set.dispose())
-  t.after(() => stepB.set.dispose())
 
   // The discover entries are the only service-facing tools in the step.
   for (const names of [stepA.names, stepB.names]) {
@@ -583,15 +600,15 @@ hostTest('progressive: the initial model step offers only the discover entries, 
   }
 
   // The model-facing schema projection follows the same admission.
-  for (const [step, agent] of [[stepA, a], [stepB, b]]) {
-    const schemaNames = h.root.tools.schemas(agent, step.set).map((schema) => schema.name).sort()
+  for (const step of [stepA, stepB]) {
+    const schemaNames = step.set.declarations.map((definition) => dsh.projectToolSchema(definition, true).name).sort()
     assert.deepEqual(schemaNames, step.names)
     assert.equal(schemaNames.some((name) => name.startsWith('mcp__')), false)
   }
 
   // Honest boundary: the tools are registered; progressive hides them from the
   // Agent's step, it does not remove them from the global registry.
-  const registered = h.root.tools.definitions().map((definition) => definition.name)
+  const registered = h.root.tools.getAll().map((definition) => definition.name)
   for (const name of BUSINESS_NAMES) assert.ok(registered.includes(name), `${name} is registered globally`)
   assert.ok(registered.includes('alpha_discover'))
   assert.ok(registered.includes('beta_discover'))
@@ -620,12 +637,10 @@ hostTest('discover: the next step admits the original public names, and they exe
   const b = h.agents.b.agent
 
   const before = await h.step(a)
-  t.after(() => before.set.dispose())
   const staleB = await h.step(b)
-  t.after(() => staleB.set.dispose())
 
   // The discover call is admitted by this step, exactly as the model would see it.
-  const discover = await h.call('alpha_discover', {}, { agent: a, toolSet: before.set })
+  const discover = await h.call('alpha_discover', {}, { agent: a, toolStep: before.set })
   assert.equal(discover.isError, false)
   const catalog = JSON.parse(textOf(discover))
   assert.equal(catalog.ok, true)
@@ -646,19 +661,17 @@ hostTest('discover: the next step admits the original public names, and they exe
 
   // The next step admits the original public names and actually executes them.
   const after = await h.step(a)
-  t.after(() => after.set.dispose())
   assert.deepEqual(
     after.names.filter((name) => name.startsWith('mcp__alpha__')),
     [publicName('alpha', 'change_tools'), publicName('alpha', 'search')],
   )
-  const search = await h.call(publicName('alpha', 'search'), { value: 'x' }, { agent: a, toolSet: after.set })
+  const search = await h.call(publicName('alpha', 'search'), { value: 'x' }, { agent: a, toolStep: after.set })
   assert.equal(search.isError, false)
   assert.match(textOf(search), /alpha raw=search/)
   assert.equal(await h.callEvents('search'), 1)
 
   // Expansion is per Agent: B's very next step still sees no alpha business tool.
   const bAfter = await h.step(b)
-  t.after(() => bAfter.set.dispose())
   assert.equal(bAfter.names.some((name) => name.startsWith('mcp__alpha__')), false)
   assert.ok(bAfter.names.includes('alpha_discover'))
 
@@ -689,12 +702,10 @@ hostTest('full injection: per-tool switches and scope mismatches hide the tool, 
 
   const stepA = await h.step(a)
   const stepB = await h.step(b)
-  t.after(() => stepA.set.dispose())
-  t.after(() => stepB.set.dispose())
 
   // Full mode registers no discover entry at all.
   assert.equal(
-    h.root.tools.definitions().some((definition) => definition.name.endsWith('_discover')),
+    h.root.tools.getAll().some((definition) => definition.name.endsWith('_discover')),
     false,
     'full injection never registers a discover entry',
   )
@@ -729,7 +740,7 @@ hostTest('full injection: per-tool switches and scope mismatches hide the tool, 
   const betaSearchForA = await h.call(publicName('beta', 'search'), {}, { agent: a })
   assert.equal(betaSearchForA.isError, false)
   assert.match(textOf(betaSearchForA), /beta raw=search/)
-  const scopedForB = await h.call(publicName('beta', 'scoped'), {}, { agent: b, toolSet: stepB.set })
+  const scopedForB = await h.call(publicName('beta', 'scoped'), {}, { agent: b, toolStep: stepB.set })
   assert.equal(scopedForB.isError, false)
   assert.equal(await h.callEvents('search'), 1)
   assert.equal(await h.callEvents('scoped'), 1)
@@ -751,17 +762,13 @@ hostTest('isolation: each Agent expands its own service, and cross-service calls
   // or the other service.
   const stepA0 = await h.step(a)
   const stepB0 = await h.step(b)
-  const discoverA = await h.call('alpha_discover', {}, { agent: a, toolSet: stepA0.set })
-  const discoverB = await h.call('beta_discover', {}, { agent: b, toolSet: stepB0.set })
-  stepA0.set.dispose()
-  stepB0.set.dispose()
+  const discoverA = await h.call('alpha_discover', {}, { agent: a, toolStep: stepA0.set })
+  const discoverB = await h.call('beta_discover', {}, { agent: b, toolStep: stepB0.set })
   assert.equal(discoverA.isError, false)
   assert.equal(discoverB.isError, false)
 
   const stepA = await h.step(a)
   const stepB = await h.step(b)
-  t.after(() => stepA.set.dispose())
-  t.after(() => stepB.set.dispose())
   const alphaNames = stepA.names.filter((name) => name.startsWith('mcp__alpha__'))
   const betaNamesForA = stepA.names.filter((name) => name.startsWith('mcp__beta__'))
   const betaNames = stepB.names.filter((name) => name.startsWith('mcp__beta__'))
@@ -785,9 +792,9 @@ hostTest('isolation: each Agent expands its own service, and cross-service calls
   assert.equal(h.guardReason(publicName('alpha', 'search'), b), 'server-not-expanded')
 
   // The expansions themselves still execute for their owner.
-  const aAlpha = await h.call(publicName('alpha', 'search'), {}, { agent: a, toolSet: stepA.set })
+  const aAlpha = await h.call(publicName('alpha', 'search'), {}, { agent: a, toolStep: stepA.set })
   assert.equal(aAlpha.isError, false)
-  const bBeta = await h.call(publicName('beta', 'scoped'), {}, { agent: b, toolSet: stepB.set })
+  const bBeta = await h.call(publicName('beta', 'scoped'), {}, { agent: b, toolStep: stepB.set })
   assert.equal(bBeta.isError, false)
   assert.equal(await h.callEvents('search'), 1, 'only A\'s alpha/search reached a fixture')
   assert.equal(await h.callEvents('scoped'), 1, 'only B\'s beta/scoped reached a fixture')
@@ -802,8 +809,7 @@ hostTest('dynamic registration: a tool added through tools/change stays refused 
   // A expands alpha so the dynamic case is tested against B, for whom alpha is
   // still unexpanded.
   const stepA0 = await h.step(a)
-  const opened = await h.call('alpha_discover', {}, { agent: a, toolSet: stepA0.set })
-  stepA0.set.dispose()
+  const opened = await h.call('alpha_discover', {}, { agent: a, toolStep: stepA0.set })
   assert.equal(opened.isError, false)
 
   // Trigger the fixture's list change without an Agent: the global guard
@@ -812,7 +818,7 @@ hostTest('dynamic registration: a tool added through tools/change stays refused 
   const changed = await h.call(publicName('alpha', 'change_tools'), {})
   assert.equal(changed.isError, false)
   await waitFor(
-    () => h.root.tools.definitions().some((definition) => definition.name === newName),
+    () => h.root.tools.getAll().some((definition) => definition.name === newName),
     'the newly registered alpha tool to appear in the registry',
   )
   assert.ok((await h.events()).includes('changed'), 'the fixture emitted tools/list_changed')
@@ -856,8 +862,7 @@ hostTest('reconnect: a tool configured off before it registers is denied once it
   // A expands alpha, so only the per-tool switch — not the progressive layer —
   // can hide the tool that reconnects below.
   const before = await h.step(a)
-  const opened = await h.call('alpha_discover', {}, { agent: a, toolSet: before.set })
-  before.set.dispose()
+  const opened = await h.call('alpha_discover', {}, { agent: a, toolStep: before.set })
   assert.equal(opened.isError, false)
 
   // The user switches the still-unregistered tool off. Saving the document
@@ -876,7 +881,7 @@ hostTest('reconnect: a tool configured off before it registers is denied once it
   const changed = await h.call(publicName('alpha', 'change_tools'), {})
   assert.equal(changed.isError, false)
   await waitFor(
-    () => h.root.tools.definitions().some((definition) => definition.name === newName),
+    () => h.root.tools.getAll().some((definition) => definition.name === newName),
     'the reconnecting service to register the configured-off tool',
   )
 
@@ -898,8 +903,7 @@ hostTest('reload: a plugin remount forgets expansions and requires a fresh disco
   const a = h.agents.a.agent
 
   const before = await h.step(a)
-  const opened = await h.call('alpha_discover', {}, { agent: a, toolSet: before.set })
-  before.set.dispose()
+  const opened = await h.call('alpha_discover', {}, { agent: a, toolStep: before.set })
   assert.equal(opened.isError, false)
   const expanded = await h.stepNames(a)
   assert.ok(expanded.includes(publicName('alpha', 'search')))
@@ -909,7 +913,6 @@ hostTest('reload: a plugin remount forgets expansions and requires a fresh disco
   await h.remount()
 
   const after = await h.step(a)
-  t.after(() => after.set.dispose())
   assert.equal(
     after.names.some((name) => name.startsWith('mcp__alpha__')),
     false,
@@ -919,7 +922,7 @@ hostTest('reload: a plugin remount forgets expansions and requires a fresh disco
   assert.equal(h.guardReason(publicName('alpha', 'search'), a), 'server-not-expanded')
 
   // Re-discovery is required and works on the reloaded instance.
-  const reopened = await h.call('alpha_discover', {}, { agent: a, toolSet: after.set })
+  const reopened = await h.call('alpha_discover', {}, { agent: a, toolStep: after.set })
   assert.equal(reopened.isError, false)
   const next = await h.stepNames(a)
   assert.ok(next.includes(publicName('alpha', 'search')))

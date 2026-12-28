@@ -42,7 +42,7 @@ skips with `unverified`, the strict command fails nonzero.
 | State | one fresh `mkdtemp()` directory per harness, deleted on teardown |
 | Profile / credentials / knowledge base | none loaded or modified |
 | OpenViking | not contacted |
-| Executor | real `dsh-tool-executor-native` (PTC not exercised) |
+| Executor | real `dsh-tool-registry-native` (PTC not exercised) |
 | Agent identity | real `dsh-scope` scope keys, the same object identity `agent.ctx` tags |
 
 The agent-loop, session store and real AgentRegistry were **not** mounted. The
@@ -405,3 +405,37 @@ reported as an unverified/failed runtime, never silently accepted. The default
 makes no capability claim. The optional focused command prints the skip reason;
 the strict command (`DSH_FEASIBILITY_REQUIRED=1`, set by the cross-platform Node
 wrapper) fails nonzero instead of skipping.
+
+## DSH 0.4.0-rc.1 re-run (2026-12-28)
+
+The probes were rerun against the installed `@deepseek-ai/dsh` 0.4.0-rc.1
+(`engines.dsh` `^0.4.0-rc.1`). The historical 0.2.2-rc.3 section above is kept
+unchanged; this section records what changed on the 0.4 line.
+
+- Host probes: `npm run verify:feasibility` 21/21 pass and
+  `npm run verify:progressive` 8/8 pass; `test:lifecycle` 10/10,
+  `test:naming` 1/1, `test:restrict` 1/1, `test:activation` 7/7.
+- `tools.prepare()` now returns a `ToolStep` (project schema via
+  `projectToolSchema`) instead of the old restriction predicate API; the probes
+  capture the step and project tool names themselves.
+- `tools.getAll()` is the only listing API (no `schemas()`); `root.tools` is
+  the root-scoped service and per-agent visibility must be read through it.
+- Agent tool visibility is gated by `createAgentToolRegistry()` in the global
+  pipeline: probes no longer register their own local pipeline; in 0.4,
+  `when` predicates are replaced by the agent tool registry plus
+  `include()`/`restrict()` gating.
+- `SystemPrompt` now injects `sessionProjections`; agent/system-prompt
+  services are extended through `Service` subclasses with `NativeExecutor` as
+  the plugin module export itself.
+- `tools.restrict()` semantics on 0.4: `allow` names must come from the
+  inherited known set, `deny` accepts any name (including names not yet
+  registered), `run_code` is refused, and an unscoped call throws. The
+  activation probe was updated accordingly (a raced deny no longer reports an
+  incomplete activation; a synthetic `restrict` failure verifies the
+  conservative refresh path).
+- Default runtime discovery first checks `/opt/dsh/lib/node_modules/@deepseek-ai/dsh`
+  and then `/usr/local/lib/node_modules/@deepseek-ai/dsh`; `DSH_FEASIBILITY_ROOT`
+  still overrides it. Probes pin the tested host version (`0.4.0-rc.1`) exactly.
+- Unit suite: 343 tests; with no `git` CLI installed, 327 pass and 16 are
+  skipped (15 source-download-chain cases plus one existing skip). The probe
+  files are excluded from `npm test`.
